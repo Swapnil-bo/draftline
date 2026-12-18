@@ -36,16 +36,3 @@ draftline/
 - **Causal Delivery:** Maintain a per-replica pending buffer (`missingDeps`) so operations arriving before their `originLeft`/`originRight` dependencies are queued and integrated automatically once dependencies arrive.
 - **Binary Wire Format:** Encode ops and state vectors into compact `Uint8Array` payloads (varint/LEB128 + UTF-8) suitable for WebSocket binary frames and Postgres `bytea` storage.
 
-## Phase Map (strict gating: never scaffold a later phase early)
-Phase 0 is a bootstrap pre-step. The 6 numbered phases are 1 to 6.
-- Phase 0: Workspace bootstrap (pnpm, TS strict, vitest, packages/crdt + packages/shared skeletons only)
-- Phase 1: RGA core: IDs, RLE items, split logic, integrate, delete, causal buffer, fast-check convergence + non-interleaving proofs
-- Phase 2: Binary codec, state vectors, diff/sync messages, tombstone GC/compaction + metrics
-- Phase 3: Server: ws sync, Postgres (Drizzle, bytea), optional Redis, p95 latency metrics
-- Phase 4: Web: Next.js + CodeMirror 6 binding, ID-anchored cursors and comments
-- Phase 5: IndexedDB offline layer, reconnect and zero-loss trials
-- Phase 6: Benchmarks vs Yjs, multi-client soak harness, CI, JSON/Markdown reports
-
-## Exit Gate Protocol
-At the end of every phase: run all verification commands, paste the real output, and stop. Do not propose the next phase until I say "gate approved".
-Never explore the full codebase; only read files relevant to the current task.
