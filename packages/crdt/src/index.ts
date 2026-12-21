@@ -1,5 +1,7 @@
 export const PACKAGE_NAME = "@draftline/crdt" as const;
 
+export { RgaDocument } from "./document.js";
 export { MAX_CLIENT_ID, compareIDs, createID, idEquals, idToString } from "./id.js";
 export type { ID } from "./id.js";
+export type { BlockSnapshot, DeleteOp, DeleteRange, InsertOp, Operation } from "./ops.js";
 export type { StateVector } from "./state-vector.js";

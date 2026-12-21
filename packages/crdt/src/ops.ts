@@ -1,0 +1,40 @@
+import type { ID } from "./id.js";
+
+/**
+ * Insert a run of characters. The first character gets `id`, the rest consecutive clocks.
+ * `originLeft` / `originRight` are the ids of the characters immediately left / right of the run
+ * when it was created (null = document start / end). Tombstones count as neighbours.
+ */
+export interface InsertOp {
+  readonly type: "insert";
+  readonly id: ID;
+  readonly originLeft: ID | null;
+  readonly originRight: ID | null;
+  readonly content: string;
+}
+
+/** A contiguous range of ids of one client: (client, clock) .. (client, clock + length - 1). */
+export interface DeleteRange {
+  readonly client: number;
+  readonly clock: number;
+  readonly length: number;
+}
+
+/** Tombstone every character covered by `ranges`. Idempotent. */
+export interface DeleteOp {
+  readonly type: "delete";
+  readonly ranges: readonly DeleteRange[];
+}
+
+export type Operation = InsertOp | DeleteOp;
+
+/** Read-only view of one RLE block, for tests, debugging and later phases. */
+export interface BlockSnapshot {
+  readonly id: ID;
+  readonly originLeft: ID | null;
+  readonly originRight: ID | null;
+  /** Empty for tombstones: deleted blocks release their text and keep only `length`. */
+  readonly content: string;
+  readonly length: number;
+  readonly deleted: boolean;
+}
