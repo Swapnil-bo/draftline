@@ -1,9 +1,19 @@
-import { Encoder } from "./bytes.js";
+import { DecodeError, Decoder, Encoder } from "./bytes.js";
 import {
+  SNAPSHOT_MAGIC,
+  SNAPSHOT_VERSION,
+  SNAP_DELETED,
+  SNAP_KNOWN,
+  SNAP_ORIGIN_LEFT,
+  SNAP_ORIGIN_LEFT_PREV,
+  SNAP_ORIGIN_RIGHT,
   decodeStateVector,
   decodeUpdate,
   encodeStateVector,
+  readClient,
+  readID,
   writeDeleteSet,
+  writeID,
   writeStruct,
 } from "./codec.js";
 import { assertClientId, createID, idEquals, idToString } from "./id.js";
@@ -277,6 +287,108 @@ export class RgaDocument {
     }
     writeDeleteSet(enc, ranges);
     return enc.finish();
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Snapshots
+  // ---------------------------------------------------------------------------------------
+
+  /**
+   * Serialize the integrated state in document order, tombstones included. Buffered (not yet
+   * integrable) operations are not part of a snapshot.
+   */
+  encodeSnapshot(): Uint8Array {
+    const enc = new Encoder();
+    for (const byte of SNAPSHOT_MAGIC) enc.writeUint8(byte);
+    enc.writeUint8(SNAPSHOT_VERSION);
+
+    let count = 0;
+    for (let item = this.#head; item !== null; item = item.next) count++;
+    enc.writeVarUint(count);
+
+    let previous: Item | null = null;
+    for (let item = this.#head; item !== null; item = item.next) {
+      const chained =
+        item.originLeft !== null && previous !== null && idEquals(item.originLeft, previous.lastId);
+      let flags = 0;
+      if (item.originLeft !== null) flags |= chained ? SNAP_ORIGIN_LEFT_PREV : SNAP_ORIGIN_LEFT;
+      if (item.originRight !== null) flags |= SNAP_ORIGIN_RIGHT;
+      if (item.deleted) flags |= SNAP_DELETED;
+      enc.writeUint8(flags);
+      writeID(enc, item.id);
+      if (item.originLeft !== null && !chained) writeID(enc, item.originLeft);
+      if (item.originRight !== null) writeID(enc, item.originRight);
+      if (item.deleted) enc.writeVarUint(item.length);
+      else enc.writeString(item.content);
+      previous = item;
+    }
+    return enc.finish();
+  }
+
+  /**
+   * Rebuild a document from `encodeSnapshot()` output in one pass, with no conflict resolution.
+   * `clientId` must not be in use by any OTHER live replica (reusing the id this state was saved
+   * under is right for the same replica resuming). The rebuilt structure is fully validated; any
+   * inconsistency throws DecodeError and no document is returned.
+   */
+  static loadFromSnapshot(snapshot: Uint8Array, clientId: number): RgaDocument {
+    const dec = new Decoder(snapshot);
+    for (const expected of SNAPSHOT_MAGIC) {
+      if (dec.readUint8() !== expected) throw new DecodeError("not a Draftline snapshot");
+    }
+    const version = dec.readUint8();
+    if (version !== SNAPSHOT_VERSION) {
+      throw new DecodeError(`unsupported snapshot version ${version}`);
+    }
+
+    const doc = new RgaDocument(clientId);
+    const count = dec.readCount(4);
+    const byClient = new Map<number, Item[]>();
+    let previous: Item | null = null;
+
+    for (let i = 0; i < count; i++) {
+      const flags = dec.readUint8();
+      if ((flags & ~SNAP_KNOWN) !== 0 || (flags & 0x03) === 0x03) {
+        throw new DecodeError(`invalid block flags 0x${flags.toString(16)}`);
+      }
+      const client = readClient(dec);
+      const clock = dec.readVarUint();
+      let originLeft: ID | null = null;
+      if ((flags & SNAP_ORIGIN_LEFT) !== 0) originLeft = readID(dec);
+      else if ((flags & SNAP_ORIGIN_LEFT_PREV) !== 0) {
+        if (previous === null) throw new DecodeError("chained originLeft on the first block");
+        originLeft = previous.lastId;
+      }
+      const originRight = (flags & SNAP_ORIGIN_RIGHT) !== 0 ? readID(dec) : null;
+      const deleted = (flags & SNAP_DELETED) !== 0;
+      const content = deleted ? "" : dec.readString();
+      const length = deleted ? dec.readVarUint() : content.length;
+      if (length === 0) throw new DecodeError("empty block");
+
+      const id = createID(client, clock);
+      const item: Item = new Item(id, originLeft, originRight, content, length, deleted);
+      item.prev = previous;
+      if (previous === null) doc.#head = item;
+      else previous.next = item;
+      previous = item;
+      if (!deleted) doc.#visibleLength += length;
+
+      const list = byClient.get(client);
+      if (list === undefined) byClient.set(client, [item]);
+      else list.push(item);
+    }
+    dec.expectEnd();
+
+    for (const [client, items] of byClient) {
+      items.sort((a, b) => a.id.clock - b.id.clock);
+      doc.#store.adopt(client, items);
+    }
+    try {
+      doc.validate();
+    } catch (error) {
+      throw new DecodeError(error instanceof Error ? error.message : "corrupt snapshot");
+    }
+    return doc;
   }
 
   // ---------------------------------------------------------------------------------------

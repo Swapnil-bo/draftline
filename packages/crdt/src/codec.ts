@@ -31,18 +31,18 @@ export interface DecodedUpdate {
   readonly deletes: DeleteRange[];
 }
 
-function readClient(dec: Decoder): number {
+export function readClient(dec: Decoder): number {
   const client = dec.readVarUint();
   if (client > MAX_CLIENT_ID) throw new DecodeError(`client id ${client} out of range`);
   return client;
 }
 
-function readID(dec: Decoder): ID {
+export function readID(dec: Decoder): ID {
   const client = readClient(dec);
   return createID(client, dec.readVarUint());
 }
 
-function writeID(enc: Encoder, id: ID): void {
+export function writeID(enc: Encoder, id: ID): void {
   enc.writeVarUint(id.client);
   enc.writeVarUint(id.clock);
 }
@@ -238,3 +238,23 @@ export function decodeStateVector(bytes: Uint8Array): StateVector {
   dec.expectEnd();
   return state;
 }
+
+/*
+ * Wire format of a SNAPSHOT (the integrated state in document order, so loading needs no
+ * conflict resolution):
+ *
+ *   snapshot := "DLS", version:u8, blockCount, block*
+ *   block    := flags:u8, client, clock, [originLeft], [originRight], payload
+ *
+ *   flags 0x01  originLeft explicit -> (client, clock)
+ *   flags 0x02  originLeft = last character of the PREVIOUS block in document order
+ *   flags 0x04  originRight present -> (client, clock)
+ *   flags 0x08  deleted             -> payload is `length`, otherwise a UTF-8 string
+ */
+export const SNAPSHOT_MAGIC = [0x44, 0x4c, 0x53] as const; // "DLS"
+export const SNAPSHOT_VERSION = 1;
+export const SNAP_ORIGIN_LEFT = 0x01;
+export const SNAP_ORIGIN_LEFT_PREV = 0x02;
+export const SNAP_ORIGIN_RIGHT = 0x04;
+export const SNAP_DELETED = 0x08;
+export const SNAP_KNOWN = 0x0f;
