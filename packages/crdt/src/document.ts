@@ -1,6 +1,15 @@
+import { Encoder } from "./bytes.js";
+import {
+  decodeStateVector,
+  decodeUpdate,
+  encodeStateVector,
+  writeDeleteSet,
+  writeStruct,
+} from "./codec.js";
 import { assertClientId, createID, idEquals, idToString } from "./id.js";
 import type { ID } from "./id.js";
 import { Item } from "./item.js";
+import { insertLength } from "./ops.js";
 import type {
   ApplyResult,
   BlockSnapshot,
@@ -195,6 +204,85 @@ export class RgaDocument {
     return { applied: tally.applied, duplicates: tally.duplicates, pending: this.#pendingCount };
   }
 
+  /**
+   * Apply a binary update from `encodeOperations` or `encodeStateAsUpdate`. The whole update is
+   * decoded BEFORE anything is applied, so a malformed update throws DecodeError and changes
+   * nothing.
+   */
+  applyUpdate(update: Uint8Array): ApplyResult {
+    const { inserts, deletes } = decodeUpdate(update);
+    const ops: Operation[] = [...inserts];
+    if (deletes.length > 0) ops.push({ type: "delete", ranges: deletes });
+    return this.applyRemoteOp(ops);
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // State sync
+  // ---------------------------------------------------------------------------------------
+
+  /** What this replica has, as bytes, to send to a peer asking for a diff. */
+  encodeStateVector(): Uint8Array {
+    return encodeStateVector(this.stateVector());
+  }
+
+  /**
+   * Everything the holder of `targetStateVector` is missing: every character with a clock at or
+   * beyond the target's clock for its client (already-deleted ones as content-less tombstones),
+   * plus the delete set for characters the target already has. A state vector does not record
+   * deletions, so those are always re-sent; applying them is idempotent. With no target this is
+   * the full state. Buffered (not yet integrated) operations are not included.
+   */
+  encodeStateAsUpdate(targetStateVector?: Uint8Array): Uint8Array {
+    const target: StateVector =
+      targetStateVector === undefined ? new Map() : decodeStateVector(targetStateVector);
+    const known = (client: number): number => target.get(client) ?? 0;
+
+    const clients = [...this.#store.clients()].sort((a, b) => a - b);
+    const sending = clients.filter((client) => this.#store.nextClock(client) > known(client));
+
+    const enc = new Encoder();
+    enc.writeVarUint(sending.length);
+    for (const client of sending) {
+      const items = this.#store.items(client);
+      const from = known(client);
+      const first = from === 0 ? 0 : findItemIndex(items, from);
+      enc.writeVarUint(client);
+      enc.writeVarUint(from);
+      enc.writeVarUint(items.length - first);
+      for (let i = first; i < items.length; i++) {
+        const item = itemAt(items, i);
+        // The target may already hold a prefix of the first block: send only the rest of it.
+        const offset = i === first ? from - item.id.clock : 0;
+        writeStruct(
+          enc,
+          client,
+          item.id.clock + offset,
+          offset > 0 ? createID(client, item.id.clock + offset - 1) : item.originLeft,
+          item.originRight,
+          item.deleted ? null : item.content.slice(offset),
+          item.length - offset,
+        );
+      }
+    }
+
+    const ranges: DeleteRange[] = [];
+    for (const client of clients) {
+      const limit = known(client);
+      for (const item of this.#store.items(client)) {
+        if (item.id.clock >= limit) break;
+        if (!item.deleted) continue;
+        const length = Math.min(item.length, limit - item.id.clock);
+        ranges.push({ client, clock: item.id.clock, length }); // writeDeleteSet merges runs
+      }
+    }
+    writeDeleteSet(enc, ranges);
+    return enc.finish();
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Integration internals
+  // ---------------------------------------------------------------------------------------
+
   #receiveInsert(
     op: InsertOp,
     tally: { applied: number; duplicates: number },
@@ -202,7 +290,7 @@ export class RgaDocument {
   ): void {
     const client = op.id.client;
     const state = this.#store.nextClock(client);
-    const length = op.content.length;
+    const length = insertLength(op);
     if (length === 0 || op.id.clock + length <= state) {
       tally.duplicates++;
       return;
@@ -211,13 +299,16 @@ export class RgaDocument {
     let effective = op;
     if (op.id.clock < state) {
       // Partial overlap: keep only the not-yet-integrated suffix, chained to our last character.
-      effective = {
-        type: "insert",
+      const suffix = {
+        type: "insert" as const,
         id: createID(client, state),
         originLeft: createID(client, state - 1),
         originRight: op.originRight,
-        content: op.content.slice(state - op.id.clock),
       };
+      effective =
+        op.tombstone === undefined
+          ? { ...suffix, content: op.content.slice(state - op.id.clock) }
+          : { ...suffix, content: "", tombstone: op.id.clock + length - state };
     }
 
     const blocker = this.#blockingClient(effective);
@@ -294,13 +385,14 @@ export class RgaDocument {
 
   /** Integrate a causally ready insert whose clock equals its client's next clock. */
   #integrate(op: InsertOp): void {
+    const deleted = op.tombstone !== undefined;
     const item = new Item(
       op.id,
       op.originLeft,
       op.originRight,
-      op.content,
-      op.content.length,
-      false,
+      deleted ? "" : op.content,
+      insertLength(op),
+      deleted,
     );
 
     // Make both origins fall exactly on block boundaries.
