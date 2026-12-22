@@ -1,8 +1,16 @@
 import { assertClientId, createID, idEquals, idToString } from "./id.js";
+import type { ID } from "./id.js";
 import { Item } from "./item.js";
-import type { BlockSnapshot, DeleteOp, DeleteRange, InsertOp } from "./ops.js";
+import type {
+  ApplyResult,
+  BlockSnapshot,
+  DeleteOp,
+  DeleteRange,
+  InsertOp,
+  Operation,
+} from "./ops.js";
 import type { StateVector } from "./state-vector.js";
-import { ItemStore } from "./store.js";
+import { findItemIndex, itemAt, ItemStore } from "./store.js";
 import { assertWellFormed, isHighSurrogate } from "./unicode.js";
 
 /**
@@ -15,6 +23,18 @@ import { assertWellFormed, isHighSurrogate } from "./unicode.js";
  * records them as its originLeft (the last character of the block on its left) and originRight
  * (the first character of the block on its right, tombstones included). A local op is always
  * adjacent to both, so it can never conflict with anything.
+ *
+ * Part 4 adds the REMOTE half (`applyRemoteOp`).
+ *
+ * ORDERING INVARIANT. Every block sits strictly between its originLeft and originRight in the
+ * list. Concurrent blocks that compete for the same gap are ordered by the YATA conflict scan in
+ * `#integrate`: among blocks with the SAME originLeft the one with the smaller clientId goes
+ * first, and blocks that hang off other conflicting blocks stay glued to their parents. The final
+ * order is a deterministic function of the SET of operations, independent of arrival order, which
+ * is what makes integration commutative.
+ *
+ * Remote operations are assumed well-formed (valid origins); untrusted input is validated at the
+ * server boundary in Phase 3.
  */
 export class RgaDocument {
   readonly clientId: number;
@@ -22,6 +42,12 @@ export class RgaDocument {
   #head: Item | null = null;
   #visibleLength = 0;
   readonly #store = new ItemStore();
+
+  /** Inserts waiting on a missing dependency, keyed by the client whose clock they wait for. */
+  readonly #pendingInserts = new Map<number, InsertOp[]>();
+  /** Delete ranges that reach beyond what is integrated yet, keyed by the range's client. */
+  readonly #pendingDeletes = new Map<number, DeleteRange[]>();
+  #pendingCount = 0;
 
   constructor(clientId: number) {
     assertClientId(clientId);
@@ -35,6 +61,11 @@ export class RgaDocument {
   /** Number of visible characters (UTF-16 code units). */
   get length(): number {
     return this.#visibleLength;
+  }
+
+  /** Number of inserts and delete ranges buffered for missing dependencies. */
+  get pendingCount(): number {
+    return this.#pendingCount;
   }
 
   getText(): string {
@@ -133,6 +164,235 @@ export class RgaDocument {
     }
     this.#compact(touched);
     return { type: "delete", ranges };
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Remote operations
+  // ---------------------------------------------------------------------------------------
+
+  /**
+   * Apply operations from other replicas, in ANY order and any number of times.
+   *
+   * Causal delivery is enforced here: an insert whose originLeft / originRight (or an earlier
+   * insert of the same client) has not been integrated yet is buffered and released automatically
+   * once the dependency arrives. Characters that are already integrated are ignored (idempotent),
+   * and an op that partially overlaps integrated state is trimmed to its new suffix. Draining the
+   * buffer is iterative, so arbitrarily long dependency chains cannot overflow the stack.
+   */
+  applyRemoteOp(input: Operation | readonly Operation[]): ApplyResult {
+    const ops: readonly Operation[] = "type" in input ? [input] : input;
+    const tally = { applied: 0, duplicates: 0 };
+    const dirty = new Set<number>();
+
+    for (const op of ops) {
+      if (op.type === "insert") {
+        this.#receiveInsert(op, tally, dirty);
+      } else {
+        for (const range of op.ranges) this.#receiveDelete(range, tally);
+      }
+    }
+    this.#drain(dirty, tally);
+    return { applied: tally.applied, duplicates: tally.duplicates, pending: this.#pendingCount };
+  }
+
+  #receiveInsert(
+    op: InsertOp,
+    tally: { applied: number; duplicates: number },
+    dirty: Set<number>,
+  ): void {
+    const client = op.id.client;
+    const state = this.#store.nextClock(client);
+    const length = op.content.length;
+    if (length === 0 || op.id.clock + length <= state) {
+      tally.duplicates++;
+      return;
+    }
+
+    let effective = op;
+    if (op.id.clock < state) {
+      // Partial overlap: keep only the not-yet-integrated suffix, chained to our last character.
+      effective = {
+        type: "insert",
+        id: createID(client, state),
+        originLeft: createID(client, state - 1),
+        originRight: op.originRight,
+        content: op.content.slice(state - op.id.clock),
+      };
+    }
+
+    const blocker = this.#blockingClient(effective);
+    if (blocker !== null) {
+      const queue = this.#pendingInserts.get(blocker);
+      if (queue === undefined) this.#pendingInserts.set(blocker, [effective]);
+      else queue.push(effective);
+      this.#pendingCount++;
+      return;
+    }
+
+    this.#integrate(effective);
+    tally.applied++;
+    dirty.add(client);
+  }
+
+  #receiveDelete(range: DeleteRange, tally: { applied: number }): void {
+    if (range.length <= 0) return;
+    const state = this.#store.nextClock(range.client);
+    const end = range.clock + range.length;
+
+    if (range.clock >= state) {
+      this.#enqueueDelete(range);
+      return;
+    }
+    this.#deleteRange(range.client, range.clock, Math.min(end, state) - range.clock);
+    tally.applied++;
+    if (end > state) {
+      this.#enqueueDelete({ client: range.client, clock: state, length: end - state });
+    }
+  }
+
+  #enqueueDelete(range: DeleteRange): void {
+    const queue = this.#pendingDeletes.get(range.client);
+    if (queue === undefined) this.#pendingDeletes.set(range.client, [range]);
+    else queue.push(range);
+    this.#pendingCount++;
+  }
+
+  /** Client whose missing clock blocks `op`, or null if it can be integrated now. */
+  #blockingClient(op: InsertOp): number | null {
+    if (op.id.clock > this.#store.nextClock(op.id.client)) return op.id.client;
+    const left = op.originLeft;
+    if (left !== null && this.#store.nextClock(left.client) <= left.clock) return left.client;
+    const right = op.originRight;
+    if (right !== null && this.#store.nextClock(right.client) <= right.clock) return right.client;
+    return null;
+  }
+
+  /** Retry buffered work for every client whose state advanced, until a fixpoint. */
+  #drain(dirty: Set<number>, tally: { applied: number; duplicates: number }): void {
+    while (dirty.size > 0) {
+      const next = dirty.values().next();
+      if (next.done === true) break;
+      const client = next.value;
+      dirty.delete(client);
+
+      const inserts = this.#pendingInserts.get(client);
+      if (inserts !== undefined) {
+        this.#pendingInserts.delete(client);
+        this.#pendingCount -= inserts.length;
+        inserts.sort((a, b) => a.id.clock - b.id.clock);
+        for (const op of inserts) this.#receiveInsert(op, tally, dirty);
+      }
+
+      const deletes = this.#pendingDeletes.get(client);
+      if (deletes !== undefined) {
+        this.#pendingDeletes.delete(client);
+        this.#pendingCount -= deletes.length;
+        for (const range of deletes) this.#receiveDelete(range, tally);
+      }
+    }
+  }
+
+  /** Integrate a causally ready insert whose clock equals its client's next clock. */
+  #integrate(op: InsertOp): void {
+    const item = new Item(
+      op.id,
+      op.originLeft,
+      op.originRight,
+      op.content,
+      op.content.length,
+      false,
+    );
+
+    // Make both origins fall exactly on block boundaries.
+    let left = op.originLeft === null ? null : this.#cleanEnd(op.originLeft);
+    const right = op.originRight === null ? null : this.#cleanStart(op.originRight);
+
+    // YATA conflict scan over the blocks currently between the origins.
+    const first = left === null ? this.#head : left.next;
+    if (first !== right) {
+      const scanned = new Set<Item>(); // blocks passed so far (all lie right of originLeft)
+      const conflicting = new Set<Item>(); // scanned blocks that may still precede `item`
+      for (let o = first; o !== null && o !== right; o = o.next) {
+        scanned.add(o);
+        conflicting.add(o);
+        if (idEquals(op.originLeft, o.originLeft)) {
+          // Same left origin: order by client id; equal right origins also settle it.
+          if (o.id.client < op.id.client) {
+            left = o;
+            conflicting.clear();
+          } else if (idEquals(op.originRight, o.originRight)) {
+            break;
+          }
+        } else if (o.originLeft !== null) {
+          const origin = this.#store.find(o.originLeft);
+          if (origin !== undefined && scanned.has(origin)) {
+            // `o` hangs off a block inside the conflict zone. If that block can no longer
+            // precede `item` (it was passed over), `o` belongs to a subtree that ends up
+            // left of `item`, so `item` goes after it.
+            if (!conflicting.has(origin)) {
+              left = o;
+              conflicting.clear();
+            }
+          } else {
+            break;
+          }
+        } else {
+          break;
+        }
+      }
+    }
+
+    this.#link(item, left);
+  }
+
+  /** Tombstone ids (client, clock) .. +length. Precondition: all of them are integrated. */
+  #deleteRange(client: number, clock: number, length: number): void {
+    const items = this.#store.items(client);
+    let index = findItemIndex(items, clock);
+    if (index < 0) throw new Error("internal error: delete range below state is not integrated");
+
+    const first = itemAt(items, index);
+    if (first.id.clock < clock) {
+      this.#split(first, clock - first.id.clock);
+      index += 1;
+    }
+
+    const end = clock + length;
+    const touched: Item[] = [];
+    let cursor = clock;
+    while (cursor < end) {
+      const item = itemAt(items, index);
+      if (item.id.clock + item.length > end) this.#split(item, end - item.id.clock);
+      if (!item.deleted) {
+        this.#visibleLength -= item.length;
+        item.markDeleted();
+        touched.push(item);
+      }
+      cursor = item.id.clock + item.length;
+      index += 1;
+    }
+    this.#compact(touched);
+  }
+
+  /** Block that ENDS exactly at `id`, splitting if `id` is inside a block. */
+  #cleanEnd(id: ID): Item {
+    const item = this.#requireItem(id);
+    const offset = id.clock - item.id.clock + 1;
+    if (offset < item.length) this.#split(item, offset);
+    return item;
+  }
+
+  /** Block that STARTS exactly at `id`, splitting if `id` is inside a block. */
+  #cleanStart(id: ID): Item {
+    const item = this.#requireItem(id);
+    const offset = id.clock - item.id.clock;
+    return offset > 0 ? this.#split(item, offset) : item;
+  }
+
+  #requireItem(id: ID): Item {
+    const item = this.#store.find(id);
+    if (item === undefined) throw new Error(`internal error: ${idToString(id)} is not integrated`);
+    return item;
   }
 
   // ---------------------------------------------------------------------------------------

@@ -38,3 +38,12 @@ export interface BlockSnapshot {
   readonly length: number;
   readonly deleted: boolean;
 }
+
+export interface ApplyResult {
+  /** Inserts integrated + delete ranges (fully or partly) applied, including released ones. */
+  readonly applied: number;
+  /** Inserts dropped because every character was already integrated. */
+  readonly duplicates: number;
+  /** Inserts + delete ranges still waiting for causal dependencies after this call. */
+  readonly pending: number;
+}
