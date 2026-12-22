@@ -4,6 +4,9 @@ import type { ID } from "./id.js";
  * Insert a run of characters. The first character gets `id`, the rest consecutive clocks.
  * `originLeft` / `originRight` are the ids of the characters immediately left / right of the run
  * when it was created (null = document start / end). Tombstones count as neighbours.
+ *
+ * `tombstone` is set only for content-less structs produced by state sync: the run was already
+ * deleted when it was encoded, so only its length travels. For those, `content` is "".
  */
 export interface InsertOp {
   readonly type: "insert";
@@ -11,6 +14,12 @@ export interface InsertOp {
   readonly originLeft: ID | null;
   readonly originRight: ID | null;
   readonly content: string;
+  readonly tombstone?: number;
+}
+
+/** Number of characters an insert covers. */
+export function insertLength(op: InsertOp): number {
+  return op.tombstone ?? op.content.length;
 }
 
 /** A contiguous range of ids of one client: (client, clock) .. (client, clock + length - 1). */

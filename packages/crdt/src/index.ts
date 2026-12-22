@@ -13,3 +13,6 @@ export type {
 } from "./ops.js";
 export type { StateVector } from "./state-vector.js";
 export { DecodeError } from "./bytes.js";
+export { decodeStateVector, decodeUpdate, encodeOperations, encodeStateVector } from "./codec.js";
+export type { DecodedUpdate } from "./codec.js";
+export { insertLength } from "./ops.js";
