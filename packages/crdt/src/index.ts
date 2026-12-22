@@ -12,3 +12,4 @@ export type {
   Operation,
 } from "./ops.js";
 export type { StateVector } from "./state-vector.js";
+export { DecodeError } from "./bytes.js";
