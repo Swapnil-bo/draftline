@@ -27,6 +27,7 @@ import type {
   DeleteRange,
   InsertOp,
   Operation,
+  RelativePosition,
 } from "./ops.js";
 import type { StateVector } from "./state-vector.js";
 import { findItemIndex, itemAt, ItemStore } from "./store.js";
@@ -287,6 +288,51 @@ export class RgaDocument {
     }
     writeDeleteSet(enc, ranges);
     return enc.finish();
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // Relative positions (cursors and comments)
+  // ---------------------------------------------------------------------------------------
+
+  /**
+   * Anchor the gap before visible character `index` to a character id, so that it survives any
+   * concurrent edit. assoc = 1 sticks to the character on the right (the position moves along
+   * when text is inserted AT it); assoc = -1 sticks to the character on the left. O(B).
+   */
+  createRelativePosition(index: number, assoc: -1 | 1): RelativePosition {
+    assertIndex(index, this.#visibleLength, "index");
+    if (assoc !== 1 && assoc !== -1) throw new RangeError("assoc must be -1 or 1");
+
+    if (index > 0 && index < this.#visibleLength) {
+      const previous = this.#charAt(index - 1);
+      if (isHighSurrogate(previous.item.content.charCodeAt(previous.offset))) {
+        throw new RangeError(`position ${index} lies inside a surrogate pair`);
+      }
+    }
+    const target = assoc === 1 ? index : index - 1;
+    if (target < 0 || target >= this.#visibleLength) return { itemId: null, assoc };
+    const { item, offset } = this.#charAt(target);
+    return { itemId: createID(item.id.client, item.id.clock + offset), assoc };
+  }
+
+  /**
+   * Current visible index of an anchor. If the anchored character has been deleted, the position
+   * collapses to the gap where it used to be. Throws RangeError if the anchored character has
+   * not been integrated here yet (sync first, then resolve). O(B).
+   */
+  resolveRelativePosition(anchor: RelativePosition): number {
+    if (anchor.itemId === null) return anchor.assoc === -1 ? 0 : this.#visibleLength;
+    const target = this.#store.find(anchor.itemId);
+    if (target === undefined) {
+      throw new RangeError(`anchor ${idToString(anchor.itemId)} is not integrated yet`);
+    }
+    let before = 0;
+    for (let item = this.#head; item !== null && item !== target; item = item.next) {
+      if (!item.deleted) before += item.length;
+    }
+    if (target.deleted) return before;
+    const offset = anchor.itemId.clock - target.id.clock;
+    return anchor.assoc === 1 ? before + offset : before + offset + 1;
   }
 
   // ---------------------------------------------------------------------------------------
@@ -638,6 +684,17 @@ export class RgaDocument {
     item.next = tail;
     this.#store.insertAfter(item, tail);
     return tail;
+  }
+
+  /** Live block holding visible character `index`, and the offset inside it. */
+  #charAt(index: number): { item: Item; offset: number } {
+    let remaining = index;
+    for (let item = this.#head; item !== null; item = item.next) {
+      if (item.deleted) continue;
+      if (remaining < item.length) return { item, offset: remaining };
+      remaining -= item.length;
+    }
+    throw new RangeError(`position ${index} is out of range`);
   }
 
   /**

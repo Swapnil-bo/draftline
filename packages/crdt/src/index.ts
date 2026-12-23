@@ -16,3 +16,4 @@ export { DecodeError } from "./bytes.js";
 export { decodeStateVector, decodeUpdate, encodeOperations, encodeStateVector } from "./codec.js";
 export type { DecodedUpdate } from "./codec.js";
 export { insertLength } from "./ops.js";
+export type { RelativePosition } from "./ops.js";

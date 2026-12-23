@@ -56,3 +56,13 @@ export interface ApplyResult {
   /** Inserts + delete ranges still waiting for causal dependencies after this call. */
   readonly pending: number;
 }
+
+/**
+ * Stable anchor for a cursor or comment. `itemId` is the character the anchor sticks to:
+ *  - assoc = 1  : the character immediately to the RIGHT of the position (null = document end)
+ *  - assoc = -1 : the character immediately to the LEFT of the position (null = document start)
+ */
+export interface RelativePosition {
+  readonly itemId: ID | null;
+  readonly assoc: -1 | 1;
+}
