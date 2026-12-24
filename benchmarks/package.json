@@ -2,5 +2,14 @@
   "name": "@draftline/benchmarks",
   "version": "0.0.0",
   "private": true,
-  "type": "module"
+  "type": "module",
+  "scripts": {
+    "precrdt": "pnpm --filter @draftline/crdt build",
+    "crdt": "node --expose-gc --import tsx crdt-vs-yjs.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  },
+  "devDependencies": {
+    "@draftline/crdt": "workspace:^",
+    "yjs": "^13.6.33"
+  }
 }

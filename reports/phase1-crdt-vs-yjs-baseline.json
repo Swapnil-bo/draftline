@@ -1,0 +1,118 @@
+{
+  "suite": "phase1-crdt-vs-yjs-baseline",
+  "runs": 5,
+  "environment": {
+    "node": "v26.15.0",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpu": "Apple M1",
+    "cores": 8,
+    "memoryGB": 8
+  },
+  "results": [
+    {
+      "scenario": "sequential (1 replica)",
+      "ops": 10000,
+      "engine": "Draftline RGA",
+      "localApplyMs": 46.857167000000004,
+      "localOpsPerSec": 213414.52418580916,
+      "remoteMergeMs": 7.128959000000009,
+      "remoteOpsPerSec": 1402729.3465988494,
+      "payloadBytes": 32095,
+      "avgUpdateBytes": 12.58,
+      "heapMB": 0.51995849609375,
+      "checksum": "13370:b9281bcd"
+    },
+    {
+      "scenario": "sequential (1 replica)",
+      "ops": 10000,
+      "engine": "Yjs",
+      "localApplyMs": 52.58958300000006,
+      "localOpsPerSec": 190151.72643601277,
+      "remoteMergeMs": 25.612999999999943,
+      "remoteOpsPerSec": 390426.7364229111,
+      "payloadBytes": 38153,
+      "avgUpdateBytes": 14.7413,
+      "heapMB": 0.7503204345703125,
+      "checksum": "13370:b9281bcd"
+    },
+    {
+      "scenario": "concurrent (3 replicas)",
+      "ops": 9999,
+      "engine": "Draftline RGA",
+      "localApplyMs": 16.720166999999947,
+      "localOpsPerSec": 598020.3427394016,
+      "remoteMergeMs": 4.610167000000047,
+      "remoteOpsPerSec": 1445934.604971996,
+      "payloadBytes": 34723,
+      "avgUpdateBytes": 12.693169316931693,
+      "heapMB": 0.60723876953125,
+      "checksum": "16635:4d4ceafb"
+    },
+    {
+      "scenario": "concurrent (3 replicas)",
+      "ops": 9999,
+      "engine": "Yjs",
+      "localApplyMs": 35.844374000000016,
+      "localOpsPerSec": 278955.91090529284,
+      "remoteMergeMs": 25.08029099999999,
+      "remoteOpsPerSec": 265786.3897990659,
+      "payloadBytes": 41938,
+      "avgUpdateBytes": 14.833083308330833,
+      "heapMB": 0.7906646728515625,
+      "checksum": "16635:85e05d91"
+    },
+    {
+      "scenario": "sequential (1 replica)",
+      "ops": 50000,
+      "engine": "Draftline RGA",
+      "localApplyMs": 1185.802208,
+      "localOpsPerSec": 42165.548067523916,
+      "remoteMergeMs": 34.85862499999985,
+      "remoteOpsPerSec": 1434365.2395927901,
+      "payloadBytes": 178443,
+      "avgUpdateBytes": 14.23188,
+      "heapMB": 2.8561859130859375,
+      "checksum": "71686:cb8e7fd4"
+    },
+    {
+      "scenario": "sequential (1 replica)",
+      "ops": 50000,
+      "engine": "Yjs",
+      "localApplyMs": 197.40625,
+      "localOpsPerSec": 253284.78708247584,
+      "remoteMergeMs": 123.14308299999902,
+      "remoteOpsPerSec": 406031.73789306864,
+      "payloadBytes": 216709,
+      "avgUpdateBytes": 16.86982,
+      "heapMB": 3.4051895141601562,
+      "checksum": "71686:cb8e7fd4"
+    },
+    {
+      "scenario": "concurrent (3 replicas)",
+      "ops": 49998,
+      "engine": "Draftline RGA",
+      "localApplyMs": 417.6110399999998,
+      "localOpsPerSec": 119723.84638107276,
+      "remoteMergeMs": 22.397083000001658,
+      "remoteOpsPerSec": 1488229.5163168139,
+      "payloadBytes": 173313,
+      "avgUpdateBytes": 13.507740309612384,
+      "heapMB": 3.0472183227539062,
+      "checksum": "75492:2e319a96"
+    },
+    {
+      "scenario": "concurrent (3 replicas)",
+      "ops": 49998,
+      "engine": "Yjs",
+      "localApplyMs": 183.64316600000166,
+      "localOpsPerSec": 272256.2515612454,
+      "remoteMergeMs": 127.46970899999906,
+      "remoteOpsPerSec": 261489.574750659,
+      "payloadBytes": 207015,
+      "avgUpdateBytes": 15.843753750150006,
+      "heapMB": 3.7724685668945312,
+      "checksum": "75492:d6559c1c"
+    }
+  ]
+}

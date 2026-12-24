@@ -1,0 +1,10 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "paths": {
+      "@draftline/crdt": ["../packages/crdt/src/index.ts"]
+    }
+  },
+  "include": ["*.ts"]
+}
