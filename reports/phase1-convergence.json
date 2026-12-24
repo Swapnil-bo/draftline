@@ -1,0 +1,41 @@
+{
+  "suite": "phase1-convergence",
+  "seed": 20261218,
+  "requestedRuns": 500,
+  "scenariosPassed": 500,
+  "replicas": {
+    "min": 3,
+    "max": 6
+  },
+  "totals": {
+    "localEdits": 26746,
+    "multiCharPastes": 12040,
+    "deletes": 5557,
+    "sameOffsetBursts": 2031,
+    "messagesSent": 94592,
+    "messagesDelivered": 197090,
+    "duplicateDeliveries": 91542,
+    "droppedByPartition": 3168,
+    "stateVectorDiffs": 3022,
+    "partitions": 2020,
+    "relativePositionsChecked": 2073,
+    "antiEntropyRounds": 887,
+    "bytesOnWire": 1967046
+  },
+  "maxBufferedOps": 166,
+  "assertedInEveryScenario": [
+    "identical getText() on every replica",
+    "identical per-character internal order and tombstone flags",
+    "identical state vectors, empty causal buffer, structural invariants hold",
+    "relative positions resolve to the same index everywhere",
+    "commutativity: scrambled replay of all edits converges",
+    "idempotency: re-applying full state changes nothing",
+    "snapshot round trip preserves structure"
+  ],
+  "environment": {
+    "node": "v26.15.0",
+    "platform": "darwin",
+    "arch": "arm64",
+    "cpu": "Apple M1"
+  }
+}
