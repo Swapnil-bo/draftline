@@ -10,7 +10,7 @@
  * Yjs appears ONLY here, as a measuring stick (devDependency of this package).
  * Set BENCH_LABEL=name to save the reports under a suffix, BENCH_RUNS=n to change repetitions.
  */
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { arch, cpus, platform, totalmem } from "node:os";
 import { performance } from "node:perf_hooks";
 import { RgaDocument, encodeOperations } from "@draftline/crdt";
@@ -88,6 +88,8 @@ interface Replica {
   readonly text: () => string;
   readonly apply: (update: Uint8Array) => void;
   readonly fullState: () => Uint8Array;
+  /** Yjs only: the same state in its more compact, optional V2 encoding. */
+  readonly compactState?: () => Uint8Array;
 }
 
 interface Local extends Replica {
@@ -154,6 +156,7 @@ function yjsDocument(clientId: number, base?: Uint8Array) {
     text: () => text.toString(),
     apply: (update) => Y.applyUpdate(doc, update),
     fullState: () => Y.encodeStateAsUpdate(doc),
+    compactState: () => Y.encodeStateAsUpdateV2(doc),
   };
   return { doc, text, replica };
 }
@@ -234,6 +237,7 @@ interface Result {
   remoteMergeMs: number;
   remoteOpsPerSec: number;
   payloadBytes: number;
+  payloadV2Bytes: number | null;
   avgUpdateBytes: number;
   heapMB: number;
   checksum: string;
@@ -247,6 +251,7 @@ function sequential(engine: Engine, ops: number): Result {
   const local: number[] = [];
   const merge: number[] = [];
   let payloadBytes = 0;
+  let payloadV2Bytes: number | null = null;
   let updateBytes = 0;
   let digest = "";
   for (let run = 0; run < RUNS; run++) {
@@ -258,6 +263,7 @@ function sequential(engine: Engine, ops: number): Result {
     merge.push(performance.now() - started);
     if (reader.text() !== author.text()) throw new Error(`${engine.name}: replay diverged`);
     payloadBytes = author.fullState().length;
+    payloadV2Bytes = author.compactState?.().length ?? null;
     updateBytes = bytesOf(author.updates);
     digest = checksum(author.text());
   }
@@ -273,6 +279,7 @@ function sequential(engine: Engine, ops: number): Result {
     remoteMergeMs,
     remoteOpsPerSec: ops / (remoteMergeMs / 1000),
     payloadBytes,
+    payloadV2Bytes,
     avgUpdateBytes: updateBytes / ops,
     heapMB,
     checksum: digest,
@@ -291,6 +298,7 @@ function concurrent(engine: Engine, ops: number, replicas = 3, baseChars = 2000)
   const local: number[] = [];
   const merge: number[] = [];
   let payloadBytes = 0;
+  let payloadV2Bytes: number | null = null;
   let updateBytes = 0;
   let digest = "";
   let others: Uint8Array[] = [];
@@ -321,6 +329,7 @@ function concurrent(engine: Engine, ops: number, replicas = 3, baseChars = 2000)
       throw new Error(`${engine.name}: replicas diverged`);
     }
     payloadBytes = target.fullState().length;
+    payloadV2Bytes = target.compactState?.().length ?? null;
     digest = checksum(expected);
   }
   const heapMB = heapMegabytes(() => engine.build(1, scripts[0] ?? [], others, base));
@@ -335,6 +344,7 @@ function concurrent(engine: Engine, ops: number, replicas = 3, baseChars = 2000)
     remoteMergeMs,
     remoteOpsPerSec: others.length / (remoteMergeMs / 1000),
     payloadBytes,
+    payloadV2Bytes,
     avgUpdateBytes: updateBytes / totalOps,
     heapMB,
     checksum: digest,
@@ -357,6 +367,7 @@ const COLUMNS = [
   "merge ms",
   "merge ops/s",
   "payload B",
+  "Yjs V2 B",
   "B/update",
   "heap MB",
 ];
@@ -371,6 +382,7 @@ function cells(r: Result): string[] {
     fmt(r.remoteMergeMs, 1),
     fmt(r.remoteOpsPerSec),
     fmt(r.payloadBytes),
+    r.payloadV2Bytes === null ? "-" : fmt(r.payloadV2Bytes),
     fmt(r.avgUpdateBytes, 1),
     fmt(r.heapMB, 2),
   ];
@@ -388,6 +400,37 @@ function table(results: readonly Result[]): string {
       )
       .join("  ");
   return [line(COLUMNS), widths.map((w) => "-".repeat(w)).join("  "), ...rows.map(line)].join("\n");
+}
+
+const BASELINE = new URL("../reports/phase1-crdt-vs-yjs-baseline.json", import.meta.url);
+
+/** Markdown lines comparing Draftline's local edit time with the saved baseline, if any. */
+function comparedWithBaseline(results: readonly Result[]): string[] {
+  if (LABEL !== undefined || !existsSync(BASELINE)) return [];
+  const baseline = (JSON.parse(readFileSync(BASELINE, "utf8")) as { results: Result[] }).results;
+  const find = (list: readonly Result[], engine: string, like: Result): Result | undefined =>
+    list.find((r) => r.engine === engine && r.scenario === like.scenario && r.ops === like.ops);
+
+  const rows = results
+    .filter((r) => r.engine === draftline.name)
+    .flatMap((now) => {
+      const before = find(baseline, draftline.name, now);
+      const other = find(results, yjs.name, now);
+      if (before === undefined || other === undefined) return [];
+      const speedup = `${fmt(before.localApplyMs / now.localApplyMs, 1)}x`;
+      return [
+        `| ${now.scenario} | ${fmt(now.ops)} | ${fmt(before.localApplyMs, 1)} | ` +
+          `${fmt(now.localApplyMs, 1)} | ${speedup} | ${fmt(other.localApplyMs, 1)} |`,
+      ];
+    });
+  return [
+    "## Local edit time (ms): position cache vs baseline",
+    "",
+    "| scenario | ops | Draftline before | Draftline now | speed-up | Yjs now |",
+    "|---|---:|---:|---:|---:|---:|",
+    ...rows,
+    "",
+  ];
 }
 
 function main(): void {
@@ -420,6 +463,8 @@ function main(): void {
   console.log(
     "\nCross-check passed: both engines produce identical text on the sequential scripts.",
   );
+  const comparison = comparedWithBaseline(results);
+  if (comparison.length > 0) console.log(`\n${comparison.join("\n")}`);
 
   const name = `phase1-crdt-vs-yjs${LABEL === undefined ? "" : `-${LABEL}`}`;
   const markdown = [
@@ -435,9 +480,11 @@ function main(): void {
     "- local: N local edits, each also producing its binary update.",
     "- merge: a replica applying the other side's incremental updates one by one.",
     "- payload: full-state update of the final document. B/update: average incremental update.",
+    "- Yjs V2: the same Yjs state in its optional compact encoding (Draftline has one format).",
     "- heap: retained V8 heap of the final document after forced GC.",
     "- Yjs offers far more (rich types, undo, subdocuments); this compares plain-text editing only.",
     "",
+    ...comparison,
   ].join("\n");
 
   const directory = new URL("../reports/", import.meta.url);

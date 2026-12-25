@@ -33,6 +33,12 @@ import type { StateVector } from "./state-vector.js";
 import { findItemIndex, itemAt, ItemStore } from "./store.js";
 import { assertWellFormed, isHighSurrogate } from "./unicode.js";
 
+/** One live block and the visible index of its first character: a shortcut for nearby edits. */
+interface Marker {
+  readonly item: Item;
+  readonly start: number;
+}
+
 /**
  * Replicated Growable Array built from run-length-encoded blocks.
  *
@@ -61,6 +67,8 @@ export class RgaDocument {
 
   #head: Item | null = null;
   #visibleLength = 0;
+  /** Position cache. Cleared by anything that could shift or merge its block. */
+  #marker: Marker | null = null;
   readonly #store = new ItemStore();
 
   /** Inserts waiting on a missing dependency, keyed by the client whose clock they wait for. */
@@ -131,7 +139,7 @@ export class RgaDocument {
     if (text.length === 0) throw new RangeError("text must not be empty");
     assertWellFormed(text);
 
-    const { before: left, after: right } = this.#boundary(index);
+    const { before: left, after: right, beforeStart } = this.#boundary(index);
     const item = new Item(
       createID(this.clientId, this.#store.nextClock(this.clientId)),
       left === null ? null : left.lastId,
@@ -148,6 +156,10 @@ export class RgaDocument {
       content: text,
     };
     this.#link(item, left);
+    this.#marker =
+      item.mergedAway && left !== null
+        ? { item: left, start: beforeStart }
+        : { item, start: index };
     return op;
   }
 
@@ -163,6 +175,7 @@ export class RgaDocument {
 
     const start = this.#boundary(index);
     const end = this.#boundary(index + length);
+    this.#marker = null;
 
     const ranges: DeleteRange[] = [];
     const touched: Item[] = [];
@@ -183,6 +196,7 @@ export class RgaDocument {
       }
     }
     this.#compact(touched);
+    if (start.before !== null) this.#marker = { item: start.before, start: start.beforeStart };
     return { type: "delete", ranges };
   }
 
@@ -597,6 +611,7 @@ export class RgaDocument {
 
   /** Tombstone ids (client, clock) .. +length. Precondition: all of them are integrated. */
   #deleteRange(client: number, clock: number, length: number): void {
+    this.#marker = null;
     const items = this.#store.items(client);
     let index = findItemIndex(items, clock);
     if (index < 0) throw new Error("internal error: delete range below state is not integrated");
@@ -651,6 +666,7 @@ export class RgaDocument {
 
   /** Splice `item` directly after `left` (or at the head) and register it. */
   #link(item: Item, left: Item | null): void {
+    this.#marker = null;
     item.prev = left;
     if (left !== null) {
       item.next = left.next;
@@ -699,26 +715,49 @@ export class RgaDocument {
 
   /**
    * Boundary before visible character `index`, splitting a block if it falls inside one:
-   * `before` ends at visible char index-1 (null at the document start) and `after` is the block
-   * right behind it in list order, tombstones included. Refuses to cut a surrogate pair.
+   * `before` ends at visible char index-1 (null at the document start), `after` is the block right
+   * behind it in list order (tombstones included) and `beforeStart` is where `before` begins.
+   * Walks from the position cache when that is nearer than the head, so an edit costs
+   * O(distance from the previous one). Refuses to cut a surrogate pair.
    */
-  #boundary(index: number): { before: Item | null; after: Item | null } {
-    if (index === 0) return { before: null, after: this.#head };
+  #boundary(index: number): { before: Item | null; after: Item | null; beforeStart: number } {
+    if (index === 0) return { before: null, after: this.#head, beforeStart: 0 };
 
-    let remaining = index;
-    for (let item = this.#head; item !== null; item = item.next) {
+    let { item, start } = this.#startingPoint(index);
+    let remaining = index - start;
+    for (; item !== null; item = item.next) {
       if (item.deleted) continue;
       if (remaining > item.length) {
         remaining -= item.length;
+        start += item.length;
         continue;
       }
       if (isHighSurrogate(item.content.charCodeAt(remaining - 1))) {
         throw new RangeError(`position ${index} lies inside a surrogate pair`);
       }
       if (remaining < item.length) this.#split(item, remaining);
-      return { before: item, after: item.next };
+      this.#marker = { item, start };
+      return { before: item, after: item.next, beforeStart: start };
     }
     throw new RangeError(`position ${index} is out of range`);
+  }
+
+  /** A live block starting before `index` from which to scan forward: the cache or the head. */
+  #startingPoint(index: number): { item: Item | null; start: number } {
+    const marker = this.#marker;
+    if (marker !== null) {
+      if (marker.start < index) return marker;
+      if (marker.start - index < index) {
+        // The target lies a short way BEFORE the cached block: walk backwards to it.
+        let start = marker.start;
+        for (let item = marker.item.prev; item !== null; item = item.prev) {
+          if (item.deleted) continue;
+          start -= item.length;
+          if (start < index) return { item, start };
+        }
+      }
+    }
+    return { item: this.#head, start: 0 };
   }
 
   /** True if `right` is exactly the continuation a split of `left` would have produced. */
@@ -772,6 +811,8 @@ export class RgaDocument {
     };
 
     const order = new Map<Item, number>();
+    const marker = this.#marker;
+    let markerStart = -1;
     let previous: Item | null = null;
     let visible = 0;
     for (let item = this.#head; item !== null; item = item.next) {
@@ -786,11 +827,17 @@ export class RgaDocument {
         assertWellFormed(item.content);
       }
       order.set(item, order.size);
+      if (item === marker?.item) markerStart = visible;
       if (!item.deleted) visible += item.length;
       previous = item;
     }
     if (visible !== this.#visibleLength) {
       fail(`visible length ${this.#visibleLength} != actual ${visible}`);
+    }
+
+    if (marker !== null) {
+      if (marker.item.deleted) fail("position cache points at a tombstone");
+      if (markerStart !== marker.start) fail("position cache is stale");
     }
 
     let registered = 0;
