@@ -80,6 +80,13 @@ export class Encoder {
     this.#pos += byteLength;
   }
 
+  /** Raw bytes, with no length prefix. */
+  writeBytes(bytes: Uint8Array): void {
+    this.#ensure(bytes.length);
+    this.#buf.set(bytes, this.#pos);
+    this.#pos += bytes.length;
+  }
+
   /** A copy of everything written so far. */
   finish(): Uint8Array {
     return this.#buf.slice(0, this.#pos);
@@ -130,11 +137,16 @@ export class Decoder {
     return count;
   }
 
-  readString(): string {
-    const length = this.readVarUint();
+  /** The next `length` raw bytes, as a copy that does not alias the input. */
+  readBytes(length: number): Uint8Array {
     if (length > this.remaining) throw new DecodeError("unexpected end of input");
-    const bytes = this.#bytes.subarray(this.#pos, this.#pos + length);
+    const bytes = this.#bytes.slice(this.#pos, this.#pos + length);
     this.#pos += length;
+    return bytes;
+  }
+
+  readString(): string {
+    const bytes = this.readBytes(this.readVarUint());
     try {
       return textDecoder.decode(bytes);
     } catch {
