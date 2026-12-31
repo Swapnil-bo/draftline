@@ -9,6 +9,7 @@ import { createTokens } from "./auth/tokens.js";
 import type { Database } from "./db/client.js";
 import { registerDocumentRoutes } from "./documents/routes.js";
 import { installErrorHandlers } from "./http/errors.js";
+import { registerShareLinkRoutes } from "./share-links/routes.js";
 import { registerMemberRoutes } from "./workspaces/member-routes.js";
 import { registerWorkspaceRoutes } from "./workspaces/routes.js";
 
@@ -34,5 +35,6 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   registerWorkspaceRoutes(app, { db, requireSession });
   registerMemberRoutes(app, { db, requireSession });
   registerDocumentRoutes(app, { db, requireSession });
+  registerShareLinkRoutes(app, { db, requireSession });
   return app;
 }

@@ -3,8 +3,8 @@ import type { FastifyInstance } from "fastify";
 import { createDocumentRequestSchema, updateDocumentRequestSchema } from "@draftline/shared";
 import type { Document, Permission, Role } from "@draftline/shared";
 import type { Database } from "../db/client.js";
-import { documents, memberships, workspaces } from "../db/schema.js";
-import { ApiError, parseBody } from "../http/errors.js";
+import { documents, workspaces } from "../db/schema.js";
+import { parseBody } from "../http/errors.js";
 import {
   parseId,
   requireMembership,
@@ -12,27 +12,13 @@ import {
   workspaceNotFound,
 } from "../workspaces/access.js";
 import type { WorkspaceDependencies } from "../workspaces/routes.js";
+import { columns, documentNotFound, openDocument, toDocument } from "./access.js";
 
 type Transaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 interface DocumentParams {
   wsId: string;
   docId: string;
 }
-
-const documentNotFound = () => new ApiError(404, "not_found", "Document not found");
-
-const columns = {
-  id: documents.id,
-  workspaceId: documents.workspaceId,
-  title: documents.title,
-  updatedAt: documents.updatedAt,
-};
-type Row = { id: string; workspaceId: string; title: string; updatedAt: Date };
-const toDocument = (row: Row, role: Role): Document => ({
-  ...row,
-  updatedAt: row.updatedAt.toISOString(),
-  role,
-});
 
 /** A document only counts when it is in the workspace named in the URL. */
 const inWorkspace = (workspaceId: string, documentId: string) =>
@@ -80,19 +66,17 @@ export function registerDocumentRoutes(
     },
   );
 
+  /** Signed in, holding a share link (x-share-token), or both. */
   app.get<{ Params: { docId: string } }>("/docs/:docId", async (request): Promise<Document> => {
-    const { user } = await requireSession(request);
+    const header = request.headers["x-share-token"];
+    const shareToken = typeof header === "string" ? header : null;
+    // A bad sign-in token is always a 401: it must not quietly fall back to the link.
+    const signedIn = request.headers.authorization !== undefined || shareToken === null;
+    const userId = signedIn ? (await requireSession(request)).user.id : null;
     const documentId = parseId(request.params.docId, documentNotFound);
-    const [found] = await db
-      .select({ ...columns, role: memberships.role })
-      .from(documents)
-      .innerJoin(
-        memberships,
-        and(eq(memberships.workspaceId, documents.workspaceId), eq(memberships.userId, user.id)),
-      )
-      .where(eq(documents.id, documentId));
+    const found = await openDocument(db, documentId, { userId, shareToken });
     if (!found) throw documentNotFound();
-    return toDocument(found, found.role);
+    return found;
   });
 
   app.post<{ Params: { wsId: string } }>(
