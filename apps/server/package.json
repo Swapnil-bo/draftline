@@ -15,7 +15,9 @@
     "db:migrate": "node --env-file-if-exists=.env --import tsx src/db/migrate-cli.ts"
   },
   "dependencies": {
+    "@draftline/shared": "workspace:^",
     "drizzle-orm": "^0.45.4",
+    "fastify": "^5.12.10",
     "jose": "^6.3.1",
     "pg": "^8.23.1"
   },

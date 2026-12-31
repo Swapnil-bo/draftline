@@ -1,8 +1,11 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "rootDir": "src",
-    "noEmit": true
+    "noEmit": true,
+    "paths": {
+      "@draftline/crdt": ["../../packages/crdt/src/index.ts"],
+      "@draftline/shared": ["../../packages/shared/src/index.ts"]
+    }
   },
   "include": ["src"]
 }
