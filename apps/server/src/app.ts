@@ -8,6 +8,7 @@ import type { Passwords } from "./auth/routes.js";
 import { createTokens } from "./auth/tokens.js";
 import type { Database } from "./db/client.js";
 import { installErrorHandlers } from "./http/errors.js";
+import { registerMemberRoutes } from "./workspaces/member-routes.js";
 import { registerWorkspaceRoutes } from "./workspaces/routes.js";
 
 export interface AppOptions {
@@ -30,5 +31,6 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
     passwords: options.passwords ?? { hash: hashPassword, verify: verifyPassword },
   });
   registerWorkspaceRoutes(app, { db, requireSession });
+  registerMemberRoutes(app, { db, requireSession });
   return app;
 }
