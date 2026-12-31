@@ -12,7 +12,8 @@
     "test": "vitest run",
     "db:ping": "node --env-file-if-exists=.env --import tsx src/db/ping.ts",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "node --env-file-if-exists=.env --import tsx src/db/migrate-cli.ts"
+    "db:migrate": "node --env-file-if-exists=.env --import tsx src/db/migrate-cli.ts",
+    "dev": "node --env-file-if-exists=.env --import tsx src/main.ts"
   },
   "dependencies": {
     "@draftline/shared": "workspace:^",
