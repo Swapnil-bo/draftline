@@ -32,7 +32,7 @@ export function parseBody<T>(schema: Schema<T>, body: unknown): T {
 const body = (code: string, message: string) => ({ error: { code, message } });
 
 /** Database errors carry the query parameters (emails, password hashes): log only the cause. */
-function describe(error: unknown): string {
+export function describeError(error: unknown): string {
   const cause = error instanceof Error && error.cause instanceof Error ? error.cause : error;
   if (!(cause instanceof Error)) return "non-error thrown";
   if (cause.message.startsWith("Failed query")) return "database query failed";
@@ -56,7 +56,7 @@ export function installErrorHandlers(app: FastifyInstance, log: (line: string) =
     if (statusCode !== undefined && statusCode >= 400 && statusCode < 500) {
       return reply.code(statusCode).send(body("invalid_request", (error as Error).message));
     }
-    log(`${request.method} ${request.routeOptions.url ?? "?"}: ${describe(error)}`);
+    log(`${request.method} ${request.routeOptions.url ?? "?"}: ${describeError(error)}`);
     return reply.code(500).send(body("internal", "Something went wrong"));
   });
 }
