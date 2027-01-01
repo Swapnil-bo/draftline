@@ -1,26 +1,34 @@
 /**
- * One room per open document: the server's replica and the sockets editing it. Everything here is
- * synchronous, so each frame is handled completely before the next and updates leave in the order
- * they were applied. Documents live only in memory until persistence arrives (Part 9).
+ * One room per open document: its sockets and its SharedDocument. Once the document is loaded, each
+ * frame is handled completely before the next, and updates leave in the order they were applied.
  */
-import { DecodeError, RgaDocument } from "@draftline/crdt";
+import { DecodeError } from "@draftline/crdt";
 import { CloseCode, ProtocolError, can, decodeFrame, encodeFrame } from "@draftline/shared";
 import type { ErrorCode, Frame } from "@draftline/shared";
 import { WebSocket } from "ws";
 import type { RawData } from "ws";
+import type { Database } from "../db/client.js";
+import { describeError } from "../http/errors.js";
 import type { SyncSession } from "./authorize.js";
+import { SharedDocument } from "./shared-document.js";
+import type { DocumentOptions, Edit } from "./shared-document.js";
 
 interface Member {
   readonly socket: WebSocket;
   readonly session: SyncSession;
   /** Set by SYNC_STEP_1. Until then the socket has no base to apply broadcasts to. */
   synced: boolean;
+  /** Set once we have decided to hang up: anything else it sends is ignored. */
+  dropped: boolean;
+  /** Frames that arrived while the document was still loading. */
+  readonly backlog: [RawData, boolean][];
 }
 
 interface Room {
-  /** The server's replica. Id 0 never writes. */
-  readonly doc: RgaDocument;
   readonly members: Set<Member>;
+  /** Null until loaded. */
+  document: SharedDocument | null;
+  loading: Promise<void>;
 }
 
 const INTERNAL_ERROR = 1011;
@@ -35,11 +43,12 @@ function sendError(member: Member, code: ErrorCode, message: string): void {
 
 /** Say why, then hang up. */
 function expel(member: Member, code: ErrorCode, message: string): void {
+  member.dropped = true;
   sendError(member, code, message);
   member.socket.close(CloseCode.BadFrame, code);
 }
 
-function broadcast(room: Room, from: Member, update: Uint8Array): void {
+function broadcast(room: Room, from: unknown, update: Uint8Array): void {
   const bytes = encodeFrame({ type: "update", update });
   for (const member of room.members) {
     if (member !== from && member.synced) send(member, bytes);
@@ -48,51 +57,111 @@ function broadcast(room: Room, from: Member, update: Uint8Array): void {
 
 export class RoomManager {
   readonly #rooms = new Map<string, Room>();
-  readonly #log: (line: string) => void;
+  readonly #db: Database;
+  readonly #options: DocumentOptions;
 
-  constructor(log: (line: string) => void) {
-    this.#log = log;
+  constructor(db: Database, options: DocumentOptions) {
+    this.#db = db;
+    this.#options = options;
   }
 
   join(socket: WebSocket, session: SyncSession): void {
-    const room = this.#open(session.documentId);
-    const member: Member = { socket, session, synced: false };
+    const id = session.documentId;
+    const room = this.#open(id);
+    const member: Member = { socket, session, synced: false, dropped: false, backlog: [] };
     room.members.add(member);
-    socket.on("close", () => room.members.delete(member));
+    socket.on("close", () => {
+      room.members.delete(member);
+      if (room.members.size > 0 || !room.document) return;
+      if (room.document.idle) this.#evict(id, room);
+      else void room.document.flush(); // it will report idle, and be evicted then
+    });
     socket.on("message", (data: RawData, isBinary: boolean) => {
-      // Frames can still arrive after we have decided to close: ignore them.
-      if (socket.readyState !== WebSocket.OPEN) return;
-      try {
-        if (!isBinary) throw new ProtocolError("frames must be binary");
-        this.#receive(room, member, decodeFrame(data as Buffer));
-      } catch (error) {
-        if (error instanceof ProtocolError || error instanceof DecodeError) {
-          expel(member, "BAD_FRAME", "unreadable frame");
-          return;
-        }
-        this.#log(
-          `sync frame failed: ${error instanceof Error ? error.message : "non-error thrown"}`,
-        );
-        socket.close(INTERNAL_ERROR, "internal error");
-      }
+      if (room.document) this.#handle(room, member, data, isBinary);
+      else member.backlog.push([data, isBinary]);
     });
   }
 
-  /** Rooms stay until restart: evicting one now would throw its edits away. */
-  #open(documentId: string): Room {
-    let room = this.#rooms.get(documentId);
-    if (room === undefined) {
-      room = { doc: new RgaDocument(0), members: new Set() };
-      this.#rooms.set(documentId, room);
-    }
+  /** Write everything still queued. Call after the sockets have closed. */
+  async close(): Promise<void> {
+    await Promise.all(
+      [...this.#rooms.values()].map(async (room) => {
+        await room.loading;
+        await room.document?.drain();
+      }),
+    );
+    this.#rooms.clear();
+  }
+
+  #open(id: string): Room {
+    const existing = this.#rooms.get(id);
+    if (existing) return existing;
+    const room: Room = { members: new Set(), document: null, loading: Promise.resolve() };
+    this.#rooms.set(id, room);
+    room.loading = this.#load(id, room);
     return room;
+  }
+
+  async #load(id: string, room: Room): Promise<void> {
+    try {
+      room.document = await SharedDocument.load(this.#db, id, this.#options, {
+        saved: (edit: Edit) => broadcast(room, edit.from, edit.payload),
+        idle: () => this.#evict(id, room),
+        gone: () => this.#abandon(id, room, CloseCode.AccessRevoked, "document deleted"),
+      });
+    } catch (error) {
+      this.#options.log(`could not load document ${id}: ${describeError(error)}`);
+      this.#abandon(id, room, INTERNAL_ERROR, "could not load");
+      return;
+    }
+    if (!room.document) {
+      this.#abandon(id, room, CloseCode.AccessRevoked, "document deleted");
+      return;
+    }
+    for (const member of room.members) {
+      for (const [data, isBinary] of member.backlog.splice(0)) {
+        this.#handle(room, member, data, isBinary);
+      }
+    }
+    this.#evict(id, room); // everyone may have left while we were loading
+  }
+
+  /** Forget a room nobody is using and that has nothing left to write. */
+  #evict(id: string, room: Room): void {
+    if (room.members.size > 0 || (room.document && !room.document.idle)) return;
+    if (this.#rooms.get(id) === room) this.#rooms.delete(id);
+  }
+
+  #abandon(id: string, room: Room, code: number, reason: string): void {
+    for (const member of room.members) {
+      member.dropped = true;
+      member.socket.close(code, reason);
+    }
+    if (this.#rooms.get(id) === room) this.#rooms.delete(id);
+  }
+
+  #handle(room: Room, member: Member, data: RawData, isBinary: boolean): void {
+    if (member.dropped) return;
+    try {
+      if (!isBinary) throw new ProtocolError("frames must be binary");
+      this.#receive(room, member, decodeFrame(data as Buffer));
+    } catch (error) {
+      if (error instanceof ProtocolError || error instanceof DecodeError) {
+        expel(member, "BAD_FRAME", "unreadable frame");
+        return;
+      }
+      this.#options.log(`sync frame failed: ${describeError(error)}`);
+      member.dropped = true;
+      member.socket.close(INTERNAL_ERROR, "internal error");
+    }
   }
 
   #receive(room: Room, member: Member, frame: Frame): void {
     switch (frame.type) {
       case "sync-step-1": {
-        const update = room.doc.encodeStateAsUpdate(frame.stateVector);
-        const stateVector = room.doc.encodeStateVector();
+        const { saved } = room.document!; // only what is on disk
+        const update = saved.encodeStateAsUpdate(frame.stateVector);
+        const stateVector = saved.encodeStateVector();
         const { clientId } = member.session;
         send(member, encodeFrame({ type: "sync-step-2", clientId, stateVector, update }));
         member.synced = true;
@@ -113,20 +182,31 @@ export class RoomManager {
       sendError(member, "PERMISSION_DENIED", "your role cannot edit this document");
       return;
     }
-    const before = room.doc.encodeStateVector();
+    const document = room.document!;
+    const doc = document.live;
+    const before = doc.encodeStateVector();
+    const length = doc.length;
     // maxPending 0: a well-behaved client on an ordered socket never depends on anything the
     // server lacks. Holding such operations would hide them from people who join later.
-    const result = room.doc.applyUntrustedUpdate(update, {
+    const result = doc.applyUntrustedUpdate(update, {
       allowedClients: member.session.ownedClients,
       maxPending: 0,
     });
-    if (result.rejected === 0) {
-      if (result.applied > 0) broadcast(room, member, update);
-      return;
+    // A resync repeats old deletions. Inserts move the state vector and deletes shorten the text,
+    // so if neither happened there is nothing to save.
+    const changed = doc.length !== length || Buffer.compare(before, doc.encodeStateVector()) !== 0;
+    if (changed) {
+      document.submit({
+        clientId: member.session.clientId,
+        // Never store or pass on the original bytes if part of them was refused.
+        payload: result.rejected === 0 ? update : doc.encodeStateAsUpdate(before),
+        ops: result.applied,
+        from: member,
+      });
     }
-    // Pass on only what was accepted, never the original bytes.
-    if (result.applied > 0) broadcast(room, member, room.doc.encodeStateAsUpdate(before));
-    this.#log(`sync update refused: ${result.reason}`);
-    expel(member, "INVALID_UPDATE", "update refused");
+    if (result.rejected > 0) {
+      this.#options.log(`sync update refused: ${result.reason}`);
+      expel(member, "INVALID_UPDATE", "update refused");
+    }
   }
 }

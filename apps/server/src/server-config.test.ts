@@ -10,6 +10,15 @@ describe("loadServerConfig", () => {
     expect(loadServerConfig({ DATABASE_URL, JWT_SECRET }).jwtSecret).toBe(JWT_SECRET);
   });
 
+  it("reads SNAPSHOT_EVERY, defaulting to 200", () => {
+    const env = { DATABASE_URL, JWT_SECRET: "a".repeat(32) };
+    expect(loadServerConfig(env).snapshotEvery).toBe(200);
+    expect(loadServerConfig({ ...env, SNAPSHOT_EVERY: "50" }).snapshotEvery).toBe(50);
+    for (const SNAPSHOT_EVERY of ["0", "-1", "1.5", "many"]) {
+      expect(() => loadServerConfig({ ...env, SNAPSHOT_EVERY })).toThrow(ConfigError);
+    }
+  });
+
   it("refuses a missing or short secret without echoing it", () => {
     for (const JWT_SECRET of [undefined, "", "tooshort".repeat(3)]) {
       expect(() => loadServerConfig({ DATABASE_URL, JWT_SECRET })).toThrow(ConfigError);

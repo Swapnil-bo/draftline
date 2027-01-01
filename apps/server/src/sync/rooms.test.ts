@@ -123,6 +123,9 @@ class Client {
   }
 }
 
+/** Long enough for a batch to be written. */
+const written = () => new Promise((resolve) => setTimeout(resolve, 150));
+
 /** What someone who connects now is given. */
 async function serverText(as: Person, docId: string): Promise<string> {
   const client = await Client.open(as, docId);
@@ -221,6 +224,7 @@ describe("sync rooms", () => {
 
     const b = await Client.open(owner, docId, a.doc); // resync sends both, in one update
     await until(() => b.errors.length === 0 && b.text === "first second");
+    await written();
     expect(await serverText(owner, docId)).toBe("first second");
     expect(first.type).toBe("insert");
   });
@@ -244,6 +248,7 @@ describe("sync rooms", () => {
     const client = await Client.open(owner, docId);
     client.send({ type: "awareness", payload: Uint8Array.of(1) });
     client.type(0, "still here");
+    await written();
     expect(await serverText(owner, docId)).toBe("still here");
     expect([client.errors, client.closeCode]).toEqual([[], null]);
   });
@@ -270,6 +275,7 @@ describe("sync rooms", () => {
     const a = await Client.open(owner, docId);
     const b = await Client.open(owner, otherId);
     a.type(0, "one");
+    await written();
     expect(await serverText(owner, docId)).toBe("one");
     expect(await serverText(owner, otherId)).toBe("");
     expect(b.text).toBe("");

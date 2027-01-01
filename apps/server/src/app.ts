@@ -22,6 +22,8 @@ export interface AppOptions {
   readonly passwords?: Passwords;
   readonly log?: (line: string) => void;
   readonly onConnection?: ConnectionHandler;
+  /** Operations between document snapshots. */
+  readonly snapshotEvery?: number;
 }
 
 export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
@@ -41,7 +43,8 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   registerMemberRoutes(app, { db, requireSession });
   registerDocumentRoutes(app, { db, requireSession });
   registerShareLinkRoutes(app, { db, requireSession });
-  const rooms = new RoomManager(log);
+  const rooms = new RoomManager(db, { log, snapshotEvery: options.snapshotEvery ?? 200 });
+  app.addHook("onClose", () => rooms.close()); // after the sockets, before the pool goes
   const onConnection: ConnectionHandler =
     options.onConnection ?? ((socket, session) => rooms.join(socket, session));
   registerSyncUpgrade(app, { db, tokens, onConnection, log });
