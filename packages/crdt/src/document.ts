@@ -20,6 +20,8 @@ import { assertClientId, createID, idEquals, idToString } from "./id.js";
 import type { ID } from "./id.js";
 import { Item } from "./item.js";
 import { insertLength } from "./ops.js";
+import { DEFAULT_LIMITS } from "./policy.js";
+import type { UntrustedResult, UpdatePolicy } from "./policy.js";
 import type {
   ApplyResult,
   BlockSnapshot,
@@ -31,7 +33,10 @@ import type {
 } from "./ops.js";
 import type { StateVector } from "./state-vector.js";
 import { findItemIndex, itemAt, ItemStore } from "./store.js";
-import { assertWellFormed, isHighSurrogate } from "./unicode.js";
+import { assertWellFormed, isHighSurrogate, isLowSurrogate } from "./unicode.js";
+
+/** After this many refusals the rest of an update is refused unread: checks cost CPU. */
+const MAX_REFUSALS = 100;
 
 /** One live block and the visible index of its first character: a shortcut for nearby edits. */
 interface Marker {
@@ -59,8 +64,8 @@ interface Marker {
  * order is a deterministic function of the SET of operations, independent of arrival order, which
  * is what makes integration commutative.
  *
- * Remote operations are assumed well-formed (valid origins); untrusted input is validated at the
- * server boundary in Phase 3.
+ * `applyRemoteOp` assumes well-formed operations (valid origins). Input from someone you do not
+ * trust goes through `applyUntrustedUpdate`.
  */
 export class RgaDocument {
   readonly clientId: number;
@@ -76,6 +81,12 @@ export class RgaDocument {
   /** Delete ranges that reach beyond what is integrated yet, keyed by the range's client. */
   readonly #pendingDeletes = new Map<number, DeleteRange[]>();
   #pendingCount = 0;
+
+  /** Set by the first `applyUntrustedUpdate`: from then on every remote op is checked. */
+  #checked = false;
+  /** Only during an untrusted apply: what it refused, and what it added to the buffers. */
+  #refused: string[] = [];
+  #buffered: Set<InsertOp | DeleteRange> | null = null;
 
   constructor(clientId: number) {
     assertClientId(clientId);
@@ -239,6 +250,63 @@ export class RgaDocument {
     const ops: Operation[] = [...inserts];
     if (deletes.length > 0) ops.push({ type: "delete", ranges: deletes });
     return this.applyRemoteOp(ops);
+  }
+
+  /**
+   * Apply an update from someone who may be buggy or hostile. Operations that would damage the
+   * document are left out and counted in `rejected`; the rest are applied, so the document is
+   * always valid afterwards. Throws DecodeError, changing nothing, if the bytes are unreadable or
+   * too large. Relay what was accepted (`encodeStateAsUpdate` from the earlier state vector), not
+   * the original bytes, whenever `rejected` is not zero.
+   */
+  applyUntrustedUpdate(update: Uint8Array, policy: UpdatePolicy): UntrustedResult {
+    const limits = { ...DEFAULT_LIMITS, ...policy };
+    if (update.length > limits.maxBytes) {
+      throw new DecodeError(`update of ${update.length} bytes exceeds ${limits.maxBytes}`);
+    }
+    const { inserts, deletes } = decodeUpdate(update);
+    this.#checked = true;
+    this.#refused = [];
+
+    const ops: Operation[] = [];
+    let tombstones = 0;
+    for (const op of inserts) {
+      const { client, clock } = op.id;
+      const isNew = clock + insertLength(op) > this.#store.nextClock(client);
+      const waitsOnItself = [op.originLeft, op.originRight].some(
+        (origin) => origin !== null && origin.client === client && origin.clock >= clock,
+      );
+      tombstones += op.tombstone ?? 0;
+      if (isNew && !limits.allowedClients.has(client)) {
+        this.#refused.push(`insert under client ${client}, which the sender does not own`);
+      } else if (waitsOnItself) {
+        this.#refused.push("origin refers to the insert itself or to its future");
+      } else if (tombstones > limits.maxTombstoneLength) {
+        this.#refused.push("too much deleted content in one update");
+      } else {
+        ops.push(op);
+      }
+    }
+    if (deletes.length > 0) ops.push({ type: "delete", ranges: deletes });
+
+    const added = new Set<InsertOp | DeleteRange>();
+    this.#buffered = added;
+    let result: ApplyResult;
+    try {
+      result = this.applyRemoteOp(ops);
+    } finally {
+      this.#buffered = null;
+    }
+    if (this.#pendingCount > limits.maxPending) this.#evict(added);
+
+    const refused = this.#refused;
+    this.#refused = [];
+    return {
+      ...result,
+      pending: this.#pendingCount,
+      rejected: refused.length,
+      reason: refused[0] ?? null,
+    };
   }
 
   // ---------------------------------------------------------------------------------------
@@ -470,6 +538,10 @@ export class RgaDocument {
 
     let effective = op;
     if (op.id.clock < state) {
+      if (this.#checked && isLowSurrogate(op.content.charCodeAt(state - op.id.clock))) {
+        this.#refused.push("overlap would cut a surrogate pair");
+        return;
+      }
       // Partial overlap: keep only the not-yet-integrated suffix, chained to our last character.
       const suffix = {
         type: "insert" as const,
@@ -489,9 +561,18 @@ export class RgaDocument {
       if (queue === undefined) this.#pendingInserts.set(blocker, [effective]);
       else queue.push(effective);
       this.#pendingCount++;
+      this.#buffered?.add(effective);
       return;
     }
 
+    if (this.#checked) {
+      const gaveUp = this.#buffered !== null && this.#refused.length >= MAX_REFUSALS;
+      const problem = gaveUp ? "too many bad operations" : this.#originProblem(effective);
+      if (problem !== null) {
+        this.#refused.push(problem);
+        return;
+      }
+    }
     this.#integrate(effective);
     tally.applied++;
     dirty.add(client);
@@ -506,7 +587,15 @@ export class RgaDocument {
       this.#enqueueDelete(range);
       return;
     }
-    this.#deleteRange(range.client, range.clock, Math.min(end, state) - range.clock);
+    const stop = Math.min(end, state);
+    if (
+      this.#checked &&
+      (this.#cutsPair(range.client, range.clock) || this.#cutsPair(range.client, stop))
+    ) {
+      this.#refused.push("delete would cut a surrogate pair");
+      return;
+    }
+    this.#deleteRange(range.client, range.clock, stop - range.clock);
     tally.applied++;
     if (end > state) {
       this.#enqueueDelete({ client: range.client, clock: state, length: end - state });
@@ -518,6 +607,57 @@ export class RgaDocument {
     if (queue === undefined) this.#pendingDeletes.set(range.client, [range]);
     else queue.push(range);
     this.#pendingCount++;
+    this.#buffered?.add(range);
+  }
+
+  /** Why integrating this causally ready insert would damage the document, or null. */
+  #originProblem({ originLeft, originRight }: InsertOp): string | null {
+    const left = originLeft === null ? null : this.#requireItem(originLeft);
+    const right = originRight === null ? null : this.#requireItem(originRight);
+
+    if (originLeft !== null && left !== null && !left.deleted) {
+      const code = left.content.charCodeAt(originLeft.clock - left.id.clock);
+      if (isHighSurrogate(code)) return "insert inside a surrogate pair";
+    }
+    if (originRight !== null && right !== null && !right.deleted) {
+      const code = right.content.charCodeAt(originRight.clock - right.id.clock);
+      if (isLowSurrogate(code)) return "insert inside a surrogate pair";
+    }
+    if (originLeft === null || originRight === null) return null;
+
+    // The left origin must come strictly before the right one. Usually they are neighbours.
+    if (left === right) {
+      return originLeft.clock < originRight.clock ? null : "origins are out of order";
+    }
+    for (let item = left?.next ?? null; item !== null; item = item.next) {
+      if (item === right) return null;
+    }
+    return "origins are out of order";
+  }
+
+  /** True if splitting just before (client, clock) would separate the halves of a pair. */
+  #cutsPair(client: number, clock: number): boolean {
+    const item = this.#store.find(createID(client, clock));
+    if (item === undefined || item.deleted) return false;
+    const offset = clock - item.id.clock;
+    return offset > 0 && isLowSurrogate(item.content.charCodeAt(offset));
+  }
+
+  /** Take back what one update added to the buffers, leaving earlier entries alone. */
+  #evict(added: ReadonlySet<InsertOp | DeleteRange>): void {
+    const sweep = <T extends InsertOp | DeleteRange>(buffer: Map<number, T[]>): void => {
+      for (const [client, queue] of buffer) {
+        const kept = queue.filter((entry) => !added.has(entry));
+        const removed = queue.length - kept.length;
+        if (removed === 0) continue;
+        this.#pendingCount -= removed;
+        for (let i = 0; i < removed; i++) this.#refused.push("pending buffer is full");
+        if (kept.length === 0) buffer.delete(client);
+        else buffer.set(client, kept);
+      }
+    };
+    sweep(this.#pendingInserts);
+    sweep(this.#pendingDeletes);
   }
 
   /** Client whose missing clock blocks `op`, or null if it can be integrated now. */
