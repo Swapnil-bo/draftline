@@ -26,6 +26,9 @@ importers:
 
   apps/server:
     dependencies:
+      '@draftline/crdt':
+        specifier: workspace:^
+        version: link:../../packages/crdt
       '@draftline/shared':
         specifier: workspace:^
         version: link:../../packages/shared

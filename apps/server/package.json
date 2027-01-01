@@ -16,6 +16,7 @@
     "dev": "node --env-file-if-exists=.env --import tsx src/main.ts"
   },
   "dependencies": {
+    "@draftline/crdt": "workspace:^",
     "@draftline/shared": "workspace:^",
     "drizzle-orm": "^0.45.4",
     "fastify": "^5.12.10",
