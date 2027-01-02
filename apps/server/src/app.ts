@@ -2,6 +2,7 @@
 import Fastify from "fastify";
 import type { FastifyInstance } from "fastify";
 import { hashPassword, verifyPassword } from "./auth/password.js";
+import { LoginLimiter } from "./auth/login-limiter.js";
 import { createRequireSession } from "./auth/require-session.js";
 import { registerAuthRoutes } from "./auth/routes.js";
 import type { Passwords } from "./auth/routes.js";
@@ -9,6 +10,8 @@ import { createTokens } from "./auth/tokens.js";
 import type { Database } from "./db/client.js";
 import { registerDocumentRoutes } from "./documents/routes.js";
 import { installErrorHandlers } from "./http/errors.js";
+import { DEFAULT_LIMITS } from "./limits/defaults.js";
+import type { Limits } from "./limits/defaults.js";
 import { registerShareLinkRoutes } from "./share-links/routes.js";
 import type { Revoke } from "./sync/revocations.js";
 import { RoomManager } from "./sync/rooms.js";
@@ -25,6 +28,8 @@ export interface AppOptions {
   readonly onConnection?: ConnectionHandler;
   /** Operations between document snapshots. */
   readonly snapshotEvery?: number;
+  /** Overrides for the sync server's rate and memory limits. */
+  readonly limits?: Partial<Limits>;
 }
 
 export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
@@ -34,11 +39,16 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   const { db } = options;
   const tokens = createTokens(options.jwtSecret);
   const requireSession = createRequireSession(db, tokens);
-  const rooms = new RoomManager(db, { log, snapshotEvery: options.snapshotEvery ?? 200 });
+  const rooms = new RoomManager(db, {
+    log,
+    snapshotEvery: options.snapshotEvery ?? 200,
+    limits: { ...DEFAULT_LIMITS, ...options.limits },
+  });
   app.addHook("onClose", () => rooms.close()); // after the sockets, before the pool goes
   const revoke: Revoke = (matches, reason) => rooms.revoke(matches, reason);
   await registerAuthRoutes(app, {
     revoke,
+    logins: new LoginLimiter(),
     db,
     tokens,
     requireSession,

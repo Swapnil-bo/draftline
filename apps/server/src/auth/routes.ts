@@ -6,6 +6,7 @@ import type { Database } from "../db/client.js";
 import { users } from "../db/schema.js";
 import { ApiError, parseBody } from "../http/errors.js";
 import type { Revoke } from "../sync/revocations.js";
+import type { LoginLimiter } from "./login-limiter.js";
 import type { hashPassword, verifyPassword } from "./password.js";
 import type { RequireSession } from "./require-session.js";
 import type { Tokens } from "./tokens.js";
@@ -21,11 +22,12 @@ export interface AuthDependencies {
   readonly passwords: Passwords;
   readonly requireSession: RequireSession;
   readonly revoke: Revoke;
+  readonly logins: LoginLimiter;
 }
 
 export async function registerAuthRoutes(
   app: FastifyInstance,
-  { db, tokens, passwords, requireSession, revoke }: AuthDependencies,
+  { db, tokens, passwords, requireSession, revoke, logins }: AuthDependencies,
 ): Promise<void> {
   // Verified against when the email is unknown, so both failures cost the same time.
   const dummyHash = await passwords.hash("no account has this password");
@@ -49,13 +51,21 @@ export async function registerAuthRoutes(
     return respond(user, 0);
   });
 
-  app.post("/auth/login", async (request) => {
+  app.post("/auth/login", async (request, reply) => {
     const { email, password } = parseBody(loginRequestSchema, request.body);
+    // Counted before the password is checked, or parallel guesses would all get through.
+    const attempt = `${email}\n${request.ip}`;
+    const wait = logins.attempt(attempt);
+    if (wait !== null) {
+      reply.header("retry-after", wait);
+      throw new ApiError(429, "rate_limited", "Too many failed sign-ins. Try again later");
+    }
     const [row] = await db.select().from(users).where(eq(users.email, email));
     const matches = await passwords.verify(password, row?.passwordHash ?? dummyHash);
     if (!row || !matches) {
       throw new ApiError(401, "invalid_credentials", "Wrong email or password");
     }
+    logins.succeeded(attempt);
     const user = { id: row.id, email: row.email, displayName: row.displayName };
     return respond(user, row.tokenVersion);
   });

@@ -79,6 +79,11 @@ export class SharedDocument {
     return this.#queue.length === 0 && this.#writing === null;
   }
 
+  /** Edits accepted but not yet on disk. */
+  get backlog(): number {
+    return this.#queue.length;
+  }
+
   /** Queue an edit that has already been applied to `live`. */
   submit(edit: Edit): void {
     this.#queue.push(edit);

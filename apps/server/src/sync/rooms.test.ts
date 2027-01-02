@@ -3,7 +3,13 @@ import type { FastifyInstance } from "fastify";
 import WebSocket from "ws";
 import { RgaDocument, encodeOperations } from "@draftline/crdt";
 import type { Operation } from "@draftline/crdt";
-import { authResponseSchema, decodeFrame, encodeFrame, socketProtocols } from "@draftline/shared";
+import {
+  authResponseSchema,
+  decodeFrame,
+  encodeFrame,
+  encodeJson,
+  socketProtocols,
+} from "@draftline/shared";
 import type { Frame, Role } from "@draftline/shared";
 import { buildApp } from "../app.js";
 import type { DatabaseHandle } from "../db/client.js";
@@ -229,7 +235,7 @@ describe("sync rooms", () => {
     expect(first.type).toBe("insert");
   });
 
-  it("disconnects anyone who sends nonsense, and ignores presence for now", async () => {
+  it("disconnects anyone who sends nonsense, and keeps those who send presence", async () => {
     const { owner, docId } = await setup();
     const nonsense: (string | Uint8Array)[] = [
       "text frame",
@@ -246,7 +252,7 @@ describe("sync rooms", () => {
       expect([client.errors, client.closeCode]).toEqual([["BAD_FRAME"], 4400]);
     }
     const client = await Client.open(owner, docId);
-    client.send({ type: "awareness", payload: Uint8Array.of(1) });
+    client.send({ type: "awareness", payload: encodeJson({ cursor: null }) });
     client.type(0, "still here");
     await written();
     expect(await serverText(owner, docId)).toBe("still here");

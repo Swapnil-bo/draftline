@@ -15,6 +15,8 @@ export interface SyncSession {
   readonly documentId: string;
   readonly workspaceId: string;
   readonly role: Role;
+  /** What others are shown. */
+  readonly displayName: string;
   /** Exactly one of these two is set. */
   readonly userId: string | null;
   readonly shareLinkId: string | null;
@@ -46,10 +48,12 @@ export async function authorizeSocket(
   let userId: string | null = null;
   let shareToken: string | null = null;
   let expiresAt: number | null = null;
+  let displayName = "Guest";
   if (credential.kind === "bearer") {
     const signedIn = await authenticate(db, tokens, credential.token);
     if (signedIn === null) return UNAUTHORIZED;
     userId = signedIn.user.id;
+    displayName = signedIn.user.displayName;
     const { exp } = decodeJwt(credential.token); // just verified
     expiresAt = exp === undefined ? null : exp * 1000;
   } else {
@@ -88,6 +92,7 @@ export async function authorizeSocket(
     documentId,
     workspaceId: document.workspaceId,
     role: document.role,
+    displayName,
     userId,
     shareLinkId,
     clientId,
