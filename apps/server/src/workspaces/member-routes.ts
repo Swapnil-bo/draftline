@@ -28,7 +28,7 @@ const ofMember = (workspaceId: string, userId: string) =>
 
 export function registerMemberRoutes(
   app: FastifyInstance,
-  { db, requireSession }: WorkspaceDependencies,
+  { db, requireSession, revoke }: WorkspaceDependencies,
 ): void {
   /**
    * Runs one membership change with the workspace row locked. Changes to a workspace therefore
@@ -110,7 +110,7 @@ export function registerMemberRoutes(
       const workspaceId = parseId(request.params.wsId, workspaceNotFound);
       const targetId = parseId(request.params.userId, memberNotFound);
       const { role } = parseBody(updateMemberRequestSchema, request.body);
-      return change(workspaceId, user.id, async (tx, actor, creatorId) => {
+      const member = await change(workspaceId, user.id, async (tx, actor, creatorId) => {
         requirePermission(actor, "manage");
         if (targetId === creatorId && role !== "owner") throw creatorProtected();
         const [target] = await tx
@@ -122,6 +122,11 @@ export function registerMemberRoutes(
         await tx.update(memberships).set({ role }).where(ofMember(workspaceId, targetId));
         return { ...target, role };
       });
+      revoke(
+        (s) => s.workspaceId === workspaceId && s.userId === targetId && s.role !== role,
+        "your role changed",
+      );
+      return member;
     },
   );
 
@@ -140,6 +145,7 @@ export function registerMemberRoutes(
           .returning({ userId: memberships.userId });
         if (removed.length === 0) throw memberNotFound();
       });
+      revoke((s) => s.workspaceId === workspaceId && s.userId === targetId, "access removed");
       return reply.code(204).send();
     },
   );

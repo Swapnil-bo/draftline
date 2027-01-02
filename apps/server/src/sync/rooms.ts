@@ -10,6 +10,7 @@ import type { RawData } from "ws";
 import type { Database } from "../db/client.js";
 import { describeError } from "../http/errors.js";
 import type { SyncSession } from "./authorize.js";
+import type { Admission, Matches } from "./revocations.js";
 import { SharedDocument } from "./shared-document.js";
 import type { DocumentOptions, Edit } from "./shared-document.js";
 
@@ -32,6 +33,26 @@ interface Room {
 }
 
 const INTERNAL_ERROR = 1011;
+/** The longest delay a Node timer can hold: about 24 days. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** Calls `expire` at the given time. Returns how to cancel it. */
+function at(time: number, expire: () => void): () => void {
+  let timer: NodeJS.Timeout;
+  const arm = (): void => {
+    const left = time - Date.now();
+    timer = setTimeout(left > MAX_TIMER_MS ? arm : expire, Math.min(left, MAX_TIMER_MS));
+  };
+  arm();
+  return () => clearTimeout(timer);
+}
+
+/** Stop listening to it first, so that nothing it sends from now on counts. */
+function cutOff(member: Member, reason: string): void {
+  member.dropped = true;
+  sendError(member, "REVOKED", reason);
+  member.socket.close(CloseCode.AccessRevoked, reason);
+}
 
 function send(member: Member, bytes: Uint8Array): void {
   if (member.socket.readyState === WebSocket.OPEN) member.socket.send(bytes);
@@ -59,6 +80,8 @@ export class RoomManager {
   readonly #rooms = new Map<string, Room>();
   readonly #db: Database;
   readonly #options: DocumentOptions;
+  /** One list per upgrade in progress: the revocations that happened while it ran. */
+  readonly #admissions = new Set<Matches[]>();
 
   constructor(db: Database, options: DocumentOptions) {
     this.#db = db;
@@ -70,7 +93,10 @@ export class RoomManager {
     const room = this.#open(id);
     const member: Member = { socket, session, synced: false, dropped: false, backlog: [] };
     room.members.add(member);
+    const { expiresAt } = session;
+    const cancel = expiresAt === null ? null : at(expiresAt, () => cutOff(member, "expired"));
     socket.on("close", () => {
+      cancel?.();
       room.members.delete(member);
       if (room.members.size > 0 || !room.document) return;
       if (room.document.idle) this.#evict(id, room);
@@ -80,6 +106,25 @@ export class RoomManager {
       if (room.document) this.#handle(room, member, data, isBinary);
       else member.backlog.push([data, isBinary]);
     });
+  }
+
+  /** Disconnect every open socket whose access has ended, before returning. */
+  revoke(matches: Matches, reason: string): void {
+    for (const missed of this.#admissions) missed.push(matches);
+    for (const room of this.#rooms.values()) {
+      for (const member of room.members) {
+        if (!member.dropped && matches(member.session)) cutOff(member, reason);
+      }
+    }
+  }
+
+  admission(): Admission {
+    const missed: Matches[] = [];
+    this.#admissions.add(missed);
+    return {
+      allows: (session) => !missed.some((matches) => matches(session)),
+      release: () => void this.#admissions.delete(missed),
+    };
   }
 
   /** Write everything still queued. Call after the sockets have closed. */

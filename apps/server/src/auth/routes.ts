@@ -5,6 +5,7 @@ import type { AuthResponse, User } from "@draftline/shared";
 import type { Database } from "../db/client.js";
 import { users } from "../db/schema.js";
 import { ApiError, parseBody } from "../http/errors.js";
+import type { Revoke } from "../sync/revocations.js";
 import type { hashPassword, verifyPassword } from "./password.js";
 import type { RequireSession } from "./require-session.js";
 import type { Tokens } from "./tokens.js";
@@ -19,11 +20,12 @@ export interface AuthDependencies {
   readonly tokens: Tokens;
   readonly passwords: Passwords;
   readonly requireSession: RequireSession;
+  readonly revoke: Revoke;
 }
 
 export async function registerAuthRoutes(
   app: FastifyInstance,
-  { db, tokens, passwords, requireSession }: AuthDependencies,
+  { db, tokens, passwords, requireSession, revoke }: AuthDependencies,
 ): Promise<void> {
   // Verified against when the email is unknown, so both failures cost the same time.
   const dummyHash = await passwords.hash("no account has this password");
@@ -65,6 +67,7 @@ export async function registerAuthRoutes(
       .update(users)
       .set({ tokenVersion: sql`${users.tokenVersion} + 1` })
       .where(and(eq(users.id, user.id), eq(users.tokenVersion, tokenVersion)));
+    revoke((s) => s.userId === user.id, "signed out");
     return reply.code(204).send();
   });
 

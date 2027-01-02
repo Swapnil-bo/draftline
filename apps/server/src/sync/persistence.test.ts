@@ -61,8 +61,8 @@ async function setup() {
     (await app.inject({ method: "POST", url, payload, headers })).json();
   const workspaceId: string = (await post("/workspaces", { name: "W" })).id;
   const docId: string = (await post(`/workspaces/${workspaceId}/docs`, { title: "D" })).id;
-  const remove = () =>
-    app.inject({ method: "DELETE", url: `/workspaces/${workspaceId}/docs/${docId}`, headers });
+  /** Behind the server's back, so that only a failing write can tell it. */
+  const remove = () => handle.pool.query("delete from documents where id = $1", [docId]);
   return { token, docId, remove };
 }
 type Setup = Awaited<ReturnType<typeof setup>>;
@@ -256,7 +256,7 @@ describe("persistence", () => {
   it("disconnects editors of a document that has been deleted", async () => {
     const s = await setup();
     const a = await join(s);
-    expect((await s.remove()).statusCode).toBe(204);
+    await s.remove();
     a.type(0, "too late");
     await until(() => a.closeCode !== null);
     expect(a.closeCode).toBe(4003);

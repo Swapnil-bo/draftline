@@ -34,6 +34,7 @@ export interface ShareGrant {
   readonly linkId: string;
   readonly documentId: string;
   readonly role: ShareRole;
+  readonly expiresAt: Date | null;
 }
 
 /** Null for unknown, expired and revoked tokens alike. */
@@ -42,7 +43,12 @@ export async function findShareLink(
   token: string,
 ): Promise<ShareGrant | null> {
   const [link] = await db
-    .select({ linkId: shareLinks.id, documentId: shareLinks.docId, role: shareLinks.role })
+    .select({
+      linkId: shareLinks.id,
+      documentId: shareLinks.docId,
+      role: shareLinks.role,
+      expiresAt: shareLinks.expiresAt,
+    })
     .from(shareLinks)
     .where(and(eq(shareLinks.tokenHash, hashShareToken(token)), linkIsLive()));
   return link ? { ...link, role: link.role as ShareRole } : null;

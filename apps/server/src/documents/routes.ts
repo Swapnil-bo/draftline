@@ -26,7 +26,7 @@ const inWorkspace = (workspaceId: string, documentId: string) =>
 
 export function registerDocumentRoutes(
   app: FastifyInstance,
-  { db, requireSession }: WorkspaceDependencies,
+  { db, requireSession, revoke }: WorkspaceDependencies,
 ): void {
   /**
    * Runs a write while holding a shared lock on the workspace row. Writes do not block each other,
@@ -130,6 +130,7 @@ export function registerDocumentRoutes(
           .returning({ id: documents.id });
         if (removed.length === 0) throw documentNotFound();
       });
+      revoke((s) => s.documentId === documentId, "document deleted");
       return reply.code(204).send();
     },
   );

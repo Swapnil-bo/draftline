@@ -30,7 +30,7 @@ const toShareLink = (row: Row): ShareLink => ({
 
 export function registerShareLinkRoutes(
   app: FastifyInstance,
-  { db, requireSession }: WorkspaceDependencies,
+  { db, requireSession, revoke }: WorkspaceDependencies,
 ): void {
   /** For owners only. The shared lock stops a demotion landing between the check and the work. */
   function manage<T>(
@@ -119,6 +119,7 @@ export function registerShareLinkRoutes(
           .returning({ id: shareLinks.id });
         if (revoked.length === 0) throw linkNotFound();
       });
+      revoke((s) => s.shareLinkId === linkId, "link revoked");
       return reply.code(204).send();
     },
   );

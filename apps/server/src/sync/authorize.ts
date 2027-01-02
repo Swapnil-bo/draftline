@@ -1,5 +1,6 @@
 /** Decides, during the HTTP upgrade, whether a socket may open a document and as whom. */
 import { and, eq } from "drizzle-orm";
+import { decodeJwt } from "jose";
 import { can, parseSocketProtocols } from "@draftline/shared";
 import type { Role } from "@draftline/shared";
 import { authenticate } from "../auth/authenticate.js";
@@ -12,6 +13,7 @@ import type { ClientOwner } from "./client-ids.js";
 
 export interface SyncSession {
   readonly documentId: string;
+  readonly workspaceId: string;
   readonly role: Role;
   /** Exactly one of these two is set. */
   readonly userId: string | null;
@@ -20,6 +22,8 @@ export interface SyncSession {
   readonly clientId: number;
   /** Ids this socket may create text under (earlier ones too, for offline edits). */
   readonly ownedClients: ReadonlySet<number>;
+  /** When the token or link runs out (ms since 1970), or null for never. */
+  readonly expiresAt: number | null;
 }
 
 export type Decision =
@@ -41,10 +45,13 @@ export async function authorizeSocket(
 
   let userId: string | null = null;
   let shareToken: string | null = null;
+  let expiresAt: number | null = null;
   if (credential.kind === "bearer") {
     const signedIn = await authenticate(db, tokens, credential.token);
     if (signedIn === null) return UNAUTHORIZED;
     userId = signedIn.user.id;
+    const { exp } = decodeJwt(credential.token); // just verified
+    expiresAt = exp === undefined ? null : exp * 1000;
   } else {
     shareToken = credential.token;
   }
@@ -55,6 +62,7 @@ export async function authorizeSocket(
   if (document === null) return NOT_FOUND;
   const link = shareToken === null ? null : await findShareLink(db, shareToken);
   const shareLinkId = link?.linkId ?? null;
+  if (link) expiresAt = link.expiresAt?.getTime() ?? null;
 
   let clientId = 0;
   const ownedClients = new Set<number>();
@@ -76,6 +84,15 @@ export async function authorizeSocket(
     }
   }
 
-  const session = { documentId, role: document.role, userId, shareLinkId, clientId, ownedClients };
+  const session: SyncSession = {
+    documentId,
+    workspaceId: document.workspaceId,
+    role: document.role,
+    userId,
+    shareLinkId,
+    clientId,
+    ownedClients,
+    expiresAt,
+  };
   return { ok: true, session };
 }

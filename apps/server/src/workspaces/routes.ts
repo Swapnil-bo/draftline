@@ -6,10 +6,12 @@ import type { RequireSession } from "../auth/require-session.js";
 import type { Database } from "../db/client.js";
 import { memberships, workspaces } from "../db/schema.js";
 import { parseBody } from "../http/errors.js";
+import type { Revoke } from "../sync/revocations.js";
 
 export interface WorkspaceDependencies {
   readonly db: Database;
   readonly requireSession: RequireSession;
+  readonly revoke: Revoke;
 }
 
 export function registerWorkspaceRoutes(

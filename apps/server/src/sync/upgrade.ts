@@ -11,6 +11,7 @@ import type { Database } from "../db/client.js";
 import { describeError } from "../http/errors.js";
 import { authorizeSocket } from "./authorize.js";
 import type { SyncSession } from "./authorize.js";
+import type { Admission } from "./revocations.js";
 
 export type ConnectionHandler = (socket: WebSocket, session: SyncSession) => void;
 
@@ -22,6 +23,7 @@ export interface SyncDependencies {
   readonly db: Database;
   readonly tokens: Tokens;
   readonly onConnection: ConnectionHandler;
+  readonly admission: () => Admission;
   readonly log: (line: string) => void;
 }
 
@@ -33,7 +35,7 @@ function refuse(socket: Duplex, status: number): void {
 
 export function registerSyncUpgrade(
   app: FastifyInstance,
-  { db, tokens, onConnection, log }: SyncDependencies,
+  { db, tokens, onConnection, admission, log }: SyncDependencies,
 ): void {
   const sockets = new WebSocketServer({
     noServer: true,
@@ -48,14 +50,21 @@ export function registerSyncUpgrade(
     const documentId = PATH.exec(request.url ?? "")?.[1];
     if (documentId === undefined) return refuse(socket, 404);
     const header = request.headers["sec-websocket-protocol"];
-    const decision = await authorizeSocket(db, tokens, documentId, header);
-    if (closing) return refuse(socket, 503);
-    if (!decision.ok) return refuse(socket, decision.status);
-    sockets.handleUpgrade(request, socket, head, (webSocket) => {
-      // Without a listener, a protocol violation would crash the process. ws closes the socket.
-      webSocket.on("error", () => {});
-      onConnection(webSocket, decision.session);
-    });
+    const pending = admission();
+    try {
+      const decision = await authorizeSocket(db, tokens, documentId, header);
+      if (closing) return refuse(socket, 503);
+      if (!decision.ok) return refuse(socket, decision.status);
+      // Access changed while we were looking: the client should simply try again.
+      if (!pending.allows(decision.session)) return refuse(socket, 503);
+      sockets.handleUpgrade(request, socket, head, (webSocket) => {
+        // Without a listener, a protocol violation would crash the process. ws closes the socket.
+        webSocket.on("error", () => {});
+        onConnection(webSocket, decision.session);
+      });
+    } finally {
+      pending.release();
+    }
   }
 
   app.server.on("upgrade", (request, socket, head) => {

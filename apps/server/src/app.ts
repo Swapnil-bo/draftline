@@ -10,6 +10,7 @@ import type { Database } from "./db/client.js";
 import { registerDocumentRoutes } from "./documents/routes.js";
 import { installErrorHandlers } from "./http/errors.js";
 import { registerShareLinkRoutes } from "./share-links/routes.js";
+import type { Revoke } from "./sync/revocations.js";
 import { RoomManager } from "./sync/rooms.js";
 import { registerSyncUpgrade } from "./sync/upgrade.js";
 import type { ConnectionHandler } from "./sync/upgrade.js";
@@ -33,20 +34,23 @@ export async function buildApp(options: AppOptions): Promise<FastifyInstance> {
   const { db } = options;
   const tokens = createTokens(options.jwtSecret);
   const requireSession = createRequireSession(db, tokens);
+  const rooms = new RoomManager(db, { log, snapshotEvery: options.snapshotEvery ?? 200 });
+  app.addHook("onClose", () => rooms.close()); // after the sockets, before the pool goes
+  const revoke: Revoke = (matches, reason) => rooms.revoke(matches, reason);
   await registerAuthRoutes(app, {
+    revoke,
     db,
     tokens,
     requireSession,
     passwords: options.passwords ?? { hash: hashPassword, verify: verifyPassword },
   });
-  registerWorkspaceRoutes(app, { db, requireSession });
-  registerMemberRoutes(app, { db, requireSession });
-  registerDocumentRoutes(app, { db, requireSession });
-  registerShareLinkRoutes(app, { db, requireSession });
-  const rooms = new RoomManager(db, { log, snapshotEvery: options.snapshotEvery ?? 200 });
-  app.addHook("onClose", () => rooms.close()); // after the sockets, before the pool goes
+  registerWorkspaceRoutes(app, { db, requireSession, revoke });
+  registerMemberRoutes(app, { db, requireSession, revoke });
+  registerDocumentRoutes(app, { db, requireSession, revoke });
+  registerShareLinkRoutes(app, { db, requireSession, revoke });
   const onConnection: ConnectionHandler =
     options.onConnection ?? ((socket, session) => rooms.join(socket, session));
-  registerSyncUpgrade(app, { db, tokens, onConnection, log });
+  const admission = () => rooms.admission();
+  registerSyncUpgrade(app, { db, tokens, onConnection, admission, log });
   return app;
 }
